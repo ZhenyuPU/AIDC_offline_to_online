@@ -24,6 +24,7 @@ def evaluate_offline_policy(agent: PORResidualAgent,data_loader: DataLoader,) ->
         true_goals = (agent.goal_projection(next_states))
         guide_distribution = (agent.guide_policy(states))
         predicted_goals = (guide_distribution.mean)
+        # 真实目标
         guide_nll = (-guide_distribution.log_prob(true_goals))
         execute_inputs = torch.cat(
             [
@@ -36,7 +37,9 @@ def evaluate_offline_policy(agent: PORResidualAgent,data_loader: DataLoader,) ->
         execute_distribution = (agent.execute_policy(execute_inputs))
         predicted_actions = (execute_distribution.mean)
         execute_nll = (-execute_distribution.log_prob(actions))
+        # 计算差值，真实目标与网络输出目标
         goal_mse = (predicted_goals- true_goals).square().mean(dim=-1)
+        # 计算预测action和真实action差别
         action_mse = (predicted_actions - actions).square().mean(dim=-1)
         action_outside = ((predicted_actions < -1.0)|(predicted_actions > 1.0)).float().mean(dim=-1)
 

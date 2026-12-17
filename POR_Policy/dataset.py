@@ -64,6 +64,7 @@ class PriceProvider:
 class ObservationBuilder:
     """
     按照原环境 _get_observation() 的顺序构造113维状态。
+    负责从历史数据中提取机架温度、回风温度、IT功率、制冷功率、电价、室外温度和时间特征
     """
 
     def __init__(
@@ -145,7 +146,7 @@ class ObservationBuilder:
 
         chiller_power = self.last_scalar(
             sample,
-            "chiller_power_new",
+            "chiller_power_measured",
         )
 
         crac_power = self.last_scalar(
@@ -507,6 +508,11 @@ class RewardBuilder:
     ) -> tuple[float, dict]:
         timestamp = sample["timestamp"]
 
+        
+        # ------------------------------------------------------------
+        # 制冷设备成本，使用原始数据构建
+        # ------------------------------------------------------------
+                
         price = self.price_provider.get_price(
             timestamp=timestamp,
             tariff_mode=self.tariff_mode,
@@ -522,85 +528,38 @@ class RewardBuilder:
             sample,
             "cdu_power",
         )
-
-        # 使用原始数据中测量的冷水机功耗，
-        # 不再使用根据水侧冷量和固定COP计算的chiller_power_new。
+                
         chiller_power = self.scalar_from_sample(
             sample,
             "chiller_power_measured",
         )
 
-        cooling_power = (
-            crac_power
-            + cdu_power
-            + chiller_power
-        )
+        cooling_power = crac_power + cdu_power + chiller_power
+        energy_cost = price * cooling_power * self.cfg.dt_hours
+        next_temperature = np.asarray(next_rack_temperature, dtype=np.float32,)
+        
+        # ------------------------------------------------------------
+        # 软约束：代表了温度不能超过软安全边界，也就是推荐边界 
+        # ------------------------------------------------------------
+        soft_high = np.maximum(next_temperature - self.cfg.temp_soft_max, 0.0,)
+        soft_low = np.maximum(self.cfg.temp_soft_min - next_temperature, 0.0,)
+        soft_penalty = float(np.mean(soft_high ** 2) + np.mean(soft_low ** 2))
+        
+        # ------------------------------------------------------------
+        # 硬约束：代表了温度不能超过严格的安全边界
+        # ------------------------------------------------------------
+        hard_high = np.maximum(next_temperature - self.cfg.temp_max_limit, 0.0,)
+        hard_low = np.maximum(self.cfg.temp_min_limit - next_temperature, 0.0,)
+        hard_penalty = float(np.mean(hard_high ** 2) + np.mean(hard_low ** 2))
+        
+        # ------------------------------------------------------------
+        # 决策变动不能太大 
+        # ------------------------------------------------------------
+        smooth_penalty = self.action_smooth_penalty(physical_action, previous_physical_action,)
+        energy_component = - self.cfg.energy_weight * energy_cost
+        soft_component = -self.cfg.soft_temp_weight * soft_penalty
 
-        energy_cost = (
-            price
-            * cooling_power
-            * self.cfg.dt_hours
-        )
-
-        next_temperature = np.asarray(
-            next_rack_temperature,
-            dtype=np.float32,
-        )
-
-        soft_high = np.maximum(
-            next_temperature
-            - self.cfg.temp_soft_max,
-            0.0,
-        )
-
-        soft_low = np.maximum(
-            self.cfg.temp_soft_min
-            - next_temperature,
-            0.0,
-        )
-
-        soft_penalty = float(
-            np.mean(soft_high ** 2)
-            + np.mean(soft_low ** 2)
-        )
-
-        hard_high = np.maximum(
-            next_temperature
-            - self.cfg.temp_max_limit,
-            0.0,
-        )
-
-        hard_low = np.maximum(
-            self.cfg.temp_min_limit
-            - next_temperature,
-            0.0,
-        )
-
-        hard_penalty = float(
-            np.mean(hard_high ** 2)
-            + np.mean(hard_low ** 2)
-        )
-
-        smooth_penalty = self.action_smooth_penalty(
-            physical_action,
-            previous_physical_action,
-        )
-
-        energy_component = (
-            -self.cfg.energy_weight
-            * energy_cost
-        )
-
-        soft_component = (
-            -self.cfg.soft_temp_weight
-            * soft_penalty
-        )
-
-        hard_component = (
-            -self.cfg.temp_weight
-            * hard_penalty
-        )
-
+        hard_component = -self.cfg.temp_weight * hard_penalty
         smooth_component = (
             -self.cfg.action_smooth_weight
             * smooth_penalty

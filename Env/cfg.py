@@ -70,7 +70,7 @@ class EnvConfig:
     # Reward 奖励中各部分权重
     # =========================
     energy_weight: float = 1.0
-    temp_weight: float = 750.0
+    temp_weight: float = 10 # 750.0
     action_smooth_weight: float = 0.1
 
     # # =========================
@@ -82,7 +82,7 @@ class EnvConfig:
     temp_soft_max: float = 25.5
 
     # 接近边界时的软惩罚权重
-    soft_temp_weight: float = 20.0
+    soft_temp_weight: float = 0 # 20.0
 
 
     # =========================

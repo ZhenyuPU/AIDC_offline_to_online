@@ -33,11 +33,11 @@ class PORConfig:
         range(state_dim)
     )
 
-    hidden_dim: int = 256
-    hidden_layers: int = 2
+    hidden_dim: int = 512
+    hidden_layers: int = 3
 
     discount: float = 0.99
-    expectile: float = 0.9
+    expectile: float = 0.6
 
     # 数据中心奖励数值可能明显大于D4RL奖励。
     # 第一版采用较小值，后续根据advantage分布调整。
@@ -61,7 +61,7 @@ class TrainingConfig:
     device: str = "cpu"
 
     batch_size: int = 256
-    train_steps: int = 5_000
+    train_steps: int = 10000
 
     log_interval: int = 100
     evaluation_interval: int = 100

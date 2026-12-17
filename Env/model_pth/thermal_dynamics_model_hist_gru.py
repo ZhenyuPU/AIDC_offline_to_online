@@ -53,6 +53,9 @@ class DCThermalModel(nn.Module):
         self.use_crac_hard_bound = False
         self._build()
         
+        self.beta_rack_param = nn.Parameter(torch.ones(self.N))
+        self.beta_crac_param = nn.Parameter(torch.ones(self.M))
+        
     def _build(self):
         # input: fan_speed(M) + P_rack(N)
         fan_emb_dim = 6
@@ -292,6 +295,12 @@ class DCThermalModel(nn.Module):
         beta_rack = beta_all[:, :self.N].view(B, 1, self.N)     # m^r_i / Delta t
         beta_crac = beta_all[:, self.N:].view(B, 1, self.M)     # m^c_k
 
+        # beta_rack_fixed = F.softplus(self.beta_rack_param)
+        # beta_crac_fixed = F.softplus(self.beta_crac_param)
+                
+        # beta_rack = beta_rack_fixed.view(1, 1, self.N).expand(B, -1, -1)
+        # beta_crac = beta_crac_fixed.view(1, 1, self.M).expand(B, -1, -1)
+        
         # # # =========================
         # # # recover mass flow rates
         # # # dot(m)_ij = alpha_ij * beta_i
@@ -312,7 +321,7 @@ class DCThermalModel(nn.Module):
         m_rack = mdot_s_in.sum(dim=2) + mdot_r_in.sum(dim=2)  # [B, N]          \sum_j^M dot{m}^s_{i,j} + dot{m}^r_{i,j}  = dot{m}^s_i
         # m_rack = self.beta_head(z)
         m_rack = m_rack.unsqueeze(1)                          # [B, 1, N]       
-        m_rack = torch.clamp(m_rack, min=0.01, max = 10)
+        m_rack = torch.clamp(m_rack, min=0.1, max = 10)
 
         return {
             "alpha_s_in": alpha_s_in,

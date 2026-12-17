@@ -159,7 +159,7 @@ class DCThermalManagement(gym.Env):
         self.power_rack_hist = sample["power_rack_hist"].clone().to(self.device)
         self.last_crac_power = sample["crac_power"][-1].clone().to(self.device).reshape(-1)
         self.last_cdu_power = sample["cdu_power"][-1].clone().to(self.device).reshape(-1)
-        self.last_chiller_power = sample["chiller_power_new"][-1].clone().to(self.device).reshape(-1)
+        self.last_chiller_power = sample["chiller_power_measured"][-1].clone().to(self.device).reshape(-1)
         self.ambient = sample["ambient"].clone().to(self.device)    #历史时刻温度
 
         obs = self._get_observation()
@@ -636,7 +636,7 @@ class DCThermalManagement(gym.Env):
         )
         COP = torch.clamp(COP, min = 0.05)
         # 制冷功耗
-        P_cooling = torch.sum(Q_air / COP, axis=1) / 1000
+        P_cooling = torch.sum(Q_air / COP) / 1000.0
         return (P_fan + P_cooling).reshape(1)
 
 
@@ -653,9 +653,10 @@ class DCThermalManagement(gym.Env):
         # 冷凝侧等效温度，单位K
         T_cond = T_amb_t + 273.15 + delta_T_cond
         # 保证有效温升为正
-        delta_T = np.maximum(T_cond - T_evap, 2.0)
+        delta_T = torch.clamp(T_cond - T_evap, min=2.0)
         cop = eta * T_evap / delta_T
-        return q_water / cop
+        P_chiller = q_water / cop
+        return torch.clamp(P_chiller, min=0.0).reshape(1)
     
     # def _cdu_power(self, V_wat_t):
     #     q = V_wat_t / 3600.0  # m3/h -> m3/s
@@ -675,7 +676,7 @@ class DCThermalManagement(gym.Env):
         H = H0 + k_H * q ** 2
         # CDU总电功率，单位kW
         P_cdu = P0 + rho * g * q * H / eta / 1000
-        return np.maximum(P_cdu, 0)
+        return torch.clamp(P_cdu, min=0.0).reshape(1)
     
 
     def _is_terminated(self, T_r_next, T_c_next):

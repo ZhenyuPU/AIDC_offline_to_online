@@ -9,6 +9,7 @@ from .models_66 import GaussianPolicy, TwinValue
 
 
 def expectile_loss(residual: torch.Tensor,expectile: float,) -> torch.Tensor:
+    """非对称平方loss"""
     weight = torch.where(residual >= 0.0, expectile, 1.0 - expectile,)
     return (weight * residual.square()).mean()
 
@@ -97,11 +98,12 @@ class PORResidualAgent(nn.Module):
 
         with torch.no_grad():
             current_values = self.value(states)
-            advantage = (td_target - current_values) #TD误差
-            scaled_advantage = (self.config.advantage_temperature * advantage)
-            # 防止exp数值溢出。
-            scaled_advantage = (scaled_advantage.clamp(min=-20.0,max=float(torch.log(torch.tensor(self.config.max_advantage_weight))),))
-            advantage_weight = torch.exp(scaled_advantage)
+            advantage = (td_target - current_values) # TD误差
+            # 进行scale，防止exp数值溢出
+            scaled_advantage = (self.config.advantage_temperature * advantage) 
+            scaled_advantage = (scaled_advantage.clamp(min=-20.0, max=float(torch.log(torch.tensor(self.config.max_advantage_weight))),))
+            # 这个权重就是引导核心，倾向于给优势更大的状态赋予更多的权重,学习这类状态的状态转移过程
+            advantage_weight = torch.exp(scaled_advantage)  # [e^(-20), max_advantage_weight]
             next_goals = (self.goal_projection(next_states))
 
         guide_distribution = (self.guide_policy(states))
@@ -114,7 +116,7 @@ class PORResidualAgent(nn.Module):
         # ====================================
         # 3. 更新 execute policy
         # ====================================
-        execute_inputs = torch.cat([states,next_goals,],dim=-1,)
+        execute_inputs = torch.cat([states, next_goals,],dim=-1,)
         execute_distribution = (self.execute_policy(execute_inputs))
         execute_loss = (-execute_distribution.log_prob(actions)).mean()
         self.execute_optimizer.zero_grad(set_to_none=True)

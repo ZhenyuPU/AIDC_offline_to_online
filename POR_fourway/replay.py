@@ -35,7 +35,7 @@ def initialize_environment_at_index(env, month, dataset, start_index):
     env.last_crac_power = sample["crac_power"][-1].clone().to(env.device).reshape(-1)
     env.last_cdu_power = sample["cdu_power"][-1].clone().to(env.device).reshape(-1)
     env.last_chiller_power = (
-        sample["chiller_power_new"][-1].clone().to(env.device).reshape(-1)
+        sample["chiller_power_measured"][-1].clone().to(env.device).reshape(-1)
     )
     env.ambient = sample["ambient"].clone().to(env.device)
 
@@ -120,52 +120,173 @@ def make_environment(cls, cfg, datasets):
     return env
 
 
+# @torch.no_grad()
+# def replay(env, datasets, reference, mode, agent=None):
+#     """每月独立回放，按动作时间对齐实测记录。"""
+#     if mode not in ("Baseline-OneStep", "Baseline-Rollout", "POR"):
+#         raise ValueError(mode)
+#     historical = mode != "POR"
+#     if historical != isinstance(env, HistoryEnvironment) or historical != (agent is None):
+#         raise ValueError("回放模式、环境和策略不匹配")
+#     rows = []
+#     if agent is not None:
+#         was_training = agent.training
+#         agent.eval()
+#     try:
+#         for month, data in datasets.items():
+#             # print(mode, month, flush=True)
+#             observation = initialize_environment_at_index(env, month, data, 0)
+#             for i in range(len(data) - 1):
+#                 if mode == "Baseline-OneStep" and i:
+#                     initialize_environment_at_index(env, month, data, i)
+#                 timestamp = pd.Timestamp(env.current_time)
+#                 if historical:
+#                     action = reference["physical"][len(rows)], reference["smooth"][len(rows)]
+#                 else:
+#                     tensor = torch.as_tensor(observation, dtype=torch.float32, device=agent.device)
+#                     prediction, _ = agent.predict_action(tensor, clamp_action=True)
+#                     action = prediction.cpu().numpy()
+#                 observation, reward, terminated, truncated, info = env.step(action)
+#                 if terminated or (truncated and i < len(data) - 2):
+#                     raise RuntimeError(f"{mode} {month} {timestamp} 提前终止")
+#                 rows.append(make_row(env.cfg, month, timestamp, reward, info["energy_cost"],
+#                                      env.get_raw_observation()["T_r"]))
+#     finally:
+#         if agent is not None:
+#             agent.train(was_training)
+#     frame = pd.DataFrame(rows)
+#     keys = ["month", "timestamp"]
+#     if not frame[keys].equals(reference[keys]):
+#         raise ValueError(f"{mode} 时间戳与实测数据不一致")
+#     frame["split"] = reference["split"]
+#     return frame
+
+
+
+
 @torch.no_grad()
-def replay(env, datasets, reference, mode, agent=None):
-    """每月独立回放，按动作时间对齐实测记录。"""
+def replay(env, datasets, reference, mode, agent=None, split=None):
+
     if mode not in ("Baseline-OneStep", "Baseline-Rollout", "POR"):
         raise ValueError(mode)
+
     historical = mode != "POR"
-    if historical != isinstance(env, HistoryEnvironment) or historical != (agent is None):
-        raise ValueError("回放模式、环境和策略不匹配")
     rows = []
+
     if agent is not None:
         was_training = agent.training
         agent.eval()
+
     try:
         for month, data in datasets.items():
-            print(mode, month, flush=True)
-            observation = initialize_environment_at_index(env, month, data, 0)
-            for i in range(len(data) - 1):
-                if mode == "Baseline-OneStep" and i:
-                    initialize_environment_at_index(env, month, data, i)
-                timestamp = pd.Timestamp(env.current_time)
-                if historical:
-                    action = reference["physical"][len(rows)], reference["smooth"][len(rows)]
-                else:
-                    tensor = torch.as_tensor(observation, dtype=torch.float32, device=agent.device)
-                    prediction, _ = agent.predict_action(tensor, clamp_action=True)
-                    action = prediction.cpu().numpy()
-                observation, reward, terminated, truncated, info = env.step(action)
-                if terminated or (truncated and i < len(data) - 2):
-                    raise RuntimeError(f"{mode} {month} {timestamp} 提前终止")
-                rows.append(make_row(env.cfg, month, timestamp, reward, info["energy_cost"],
-                                     env.get_raw_observation()["T_r"]))
+
+            month_ref = reference[
+                reference["month"] == month
+            ].reset_index(drop=True)
+
+            assert len(month_ref) == len(data) - 1
+
+            # 选择需要评估的时间步
+            if split is None:
+                indices = np.arange(len(month_ref))
+            else:
+                indices = np.flatnonzero(
+                    month_ref["split"].to_numpy() == split
+                )
+
+            if len(indices) == 0:
+                continue
+
+            # 将不连续的时间步划分为多个连续区间
+            segments = np.split(
+                indices,
+                np.where(np.diff(indices) != 1)[0] + 1
+            )
+
+            for segment in segments:
+
+                # 每个连续区间独立初始化环境
+                observation = initialize_environment_at_index(
+                    env, month, data, segment[0]
+                )
+
+                for i in segment:
+
+                    if mode == "Baseline-OneStep":
+                        observation = initialize_environment_at_index(
+                            env, month, data, i
+                        )
+
+                    timestamp = pd.Timestamp(env.current_time)
+
+                    assert timestamp == month_ref.iloc[i]["timestamp"]
+
+                    if historical:
+                        action = (
+                            month_ref.iloc[i]["physical"],
+                            month_ref.iloc[i]["smooth"]
+                        )
+                    else:
+                        tensor = torch.as_tensor(
+                            observation,
+                            dtype=torch.float32,
+                            device=agent.device
+                        )
+
+                        prediction, _ = agent.predict_action(
+                            tensor, clamp_action=True
+                        )
+
+                        action = prediction.cpu().numpy()
+
+                    observation, reward, terminated, truncated, info = (
+                        env.step(action)
+                    )
+
+                    if terminated or (truncated and i != segment[-1]):
+                        raise RuntimeError(
+                            f"{mode} {month} {timestamp} 提前终止"
+                        )
+
+                    row = make_row(
+                        env.cfg,
+                        month,
+                        timestamp,
+                        reward,
+                        info["energy_cost"],
+                        env.get_raw_observation()["T_r"]
+                    )
+
+                    row["split"] = month_ref.iloc[i]["split"]
+
+                    rows.append(row)
+
     finally:
         if agent is not None:
             agent.train(was_training)
-    frame = pd.DataFrame(rows)
-    keys = ["month", "timestamp"]
-    if not frame[keys].equals(reference[keys]):
-        raise ValueError(f"{mode} 时间戳与实测数据不一致")
-    frame["split"] = reference["split"]
-    return frame
+
+    return pd.DataFrame(rows)
 
 
-def report(frame, cfg, mode, step, directory):
+def report(frame, cfg, mode, step, directory, splits=("train", "test")):
     records = []
-    for split in ("train", "test"):
-        metrics, daily = summarize(frame.loc[frame["split"] == split], cfg)
-        daily.to_csv(directory / f"{mode}_{split}_{step}_daily.csv", index=False)
-        records.append(dict(strategy=mode, split=split, step=step, days=len(daily), **metrics))
+
+    for split in splits:
+        metrics, daily = summarize(
+            frame.loc[frame["split"] == split], cfg
+        )
+
+        daily.to_csv(
+            directory / f"{mode}_{split}_{step}_daily.csv",
+            index=False
+        )
+
+        records.append(dict(
+            strategy=mode,
+            split=split,
+            step=step,
+            days=len(daily),
+            **metrics
+        ))
+
     return records

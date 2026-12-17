@@ -11,7 +11,7 @@ class DataConfig:
     """
 
     project_root: Path = Path(
-        r"E:\AI Data Center Thermal\aidc_management"
+        r"G:\研究生\research\aidc_management"
     )
 
     train_months: tuple[str, ...] = (
@@ -43,7 +43,7 @@ class DataConfig:
 
     cache_dir: Path = field(
         default_factory=lambda: Path(
-            r"E:\AI Data Center Thermal"
+            r"G:\研究生\research"
             r"\aidc_management\POR_Policy\cache_66"
         )
     )
@@ -98,7 +98,7 @@ class TrainingConfig:
     device: str = "cpu"
 
     batch_size: int = 256
-    train_steps: int = 1_000
+    train_steps: int = 1000
 
     log_interval: int = 100
     evaluation_interval: int = 100
@@ -108,7 +108,7 @@ class TrainingConfig:
     # 66维完整目标状态模型的单独保存目录。
     checkpoint_dir: Path = field(
         default_factory=lambda: Path(
-            r"E:\AI Data Center Thermal"
+            r"G:\研究生\research"
             r"\aidc_management\POR_Policy"
             r"\checkpoints_full_66_goal"
         )
