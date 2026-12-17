@@ -1,0 +1,33 @@
+
+
+
+
+# DC thermal model configurations
+DCThermal:
+  rho_air: 1.20     # kg/m3 空气密度
+  rho_wat: 1000.0        # kg/m3 水密度
+  c_wat:  4182.0        # J/(kg ℃) 水的比热容
+  c_p: 1005.0   # J/(kg ℃) 空气的比热容
+  v: 0.8        # % per rack 
+  N: 49         # num of rack
+  M: 6          # num of CRAC
+
+
+#热模型训练的参数设置
+Train:
+  seed: 42
+  T: 4        # 历史窗口长度
+  H: 1     # 预测窗口长度
+  stride: 1   # 滑动窗口平移距离
+
+  test_size: 0
+  val_size: 0
+
+  batch_size: 64   #1024   # 5120
+  lr: !!float 1e-3 
+  epochs: 400
+  # 1.0 preserves uniform horizon loss. Values above 1.0 emphasize later
+  # horizons while keeping the average loss scale unchanged.
+  #当horizon_end_weight值为 1.0 时，预测范围内每个未来时刻的损失权重相同；当该值大于 1.0 时，会更加重视距离当前时刻较远的预测误差。
+  horizon_end_weight: 1.0
+
