@@ -657,11 +657,25 @@ class DCThermalManagement(gym.Env):
         cop = eta * T_evap / delta_T
         return q_water / cop
     
+    # def _cdu_power(self, V_wat_t):
+    #     q = V_wat_t / 3600.0  # m3/h -> m3/s
+    #     H = 5.3707 + 1.7936e4 * q ** 2
+    #     P_cdu = 14.9932 + 997.0 * 9.81 * q * H / 0.65 / 1000.0
+    #     return torch.clamp(P_cdu, min=0.0).reshape(1)
+    
+    
     def _cdu_power(self, V_wat_t):
-        q = V_wat_t / 3600.0  # m3/h -> m3/s
-        H = 5.3707 + 1.7936e4 * q ** 2
-        P_cdu = 14.9932 + 997.0 * 9.81 * q * H / 0.65 / 1000.0
-        return torch.clamp(P_cdu, min=0.0).reshape(1)
+        P0, H0, k_H = 15.965051, 2.727064, 18377.881101
+        rho = 997.0
+        g = 9.81
+        eta = 0.65
+        # m3/h -> m3/s
+        q = V_wat_t / 3600.0
+        # 水泵扬程
+        H = H0 + k_H * q ** 2
+        # CDU总电功率，单位kW
+        P_cdu = P0 + rho * g * q * H / eta / 1000
+        return np.maximum(P_cdu, 0)
     
 
     def _is_terminated(self, T_r_next, T_c_next):
