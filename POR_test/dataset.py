@@ -61,6 +61,181 @@ class PriceProvider:
         return float(self.price.loc[timestamp])
 
 
+
+class ObservationBuilder:
+    """
+    按照原环境 _get_observation() 的顺序构造113维状态。
+    负责从历史数据中提取机架温度、回风温度、IT功率、制冷功率、电价、室外温度和时间特征
+    """
+
+    def __init__(
+        self,
+        env_cfg: EnvConfig,
+        price_provider: PriceProvider,
+        tariff_mode: str,
+    ):
+        self.cfg = env_cfg
+        self.price_provider = price_provider
+        self.tariff_mode = tariff_mode
+
+    @staticmethod
+    def normalize(
+        value: np.ndarray,
+        mean: float,
+        std: float,
+    ) -> np.ndarray:
+        return (
+            np.asarray(value, dtype=np.float32) - mean
+        ) / (std + 1e-8)
+
+    @staticmethod
+    def time_features(timestamp) -> np.ndarray:
+        timestamp = pd.Timestamp(timestamp)
+
+        hour = timestamp.hour + timestamp.minute / 60.0
+        day = timestamp.dayofyear
+
+        return np.asarray(
+            [
+                np.sin(2.0 * np.pi * hour / 24.0),
+                np.cos(2.0 * np.pi * hour / 24.0),
+                np.sin(2.0 * np.pi * day / 365.25),
+                np.cos(2.0 * np.pi * day / 365.25),
+            ],
+            dtype=np.float32,
+        )
+
+    @staticmethod
+    def last_vector(
+        sample: dict,
+        key: str,
+    ) -> np.ndarray:
+        value = to_numpy(sample[key])
+        return np.asarray(
+            value[-1],
+            dtype=np.float32,
+        ).reshape(-1)
+
+    @staticmethod
+    def last_scalar(
+        sample: dict,
+        key: str,
+    ) -> np.ndarray:
+        value = to_numpy(sample[key])
+        scalar = float(
+            np.asarray(value).reshape(-1)[-1]
+        )
+        return np.asarray([scalar], dtype=np.float32)
+
+    def build(self, sample: dict) -> np.ndarray:
+        stats = self.cfg.obs_stats
+
+        rack_temperature = self.last_vector(
+            sample,
+            "temp_rack_hist",
+        )
+
+        return_air_temperature = self.last_vector(
+            sample,
+            "ret_air_temp_hist",
+        )
+
+        rack_power = self.last_vector(
+            sample,
+            "power_rack_hist",
+        )
+
+        chiller_power = self.last_scalar(
+            sample,
+            "chiller_power_measured",
+        )
+
+        crac_power = self.last_scalar(
+            sample,
+            "crac_power",
+        )
+
+        cdu_power = self.last_scalar(
+            sample,
+            "cdu_power",
+        )
+
+        timestamp = sample["timestamp"]
+
+        price = np.asarray(
+            [
+                self.price_provider.get_price(
+                    timestamp=timestamp,
+                    tariff_mode=self.tariff_mode,
+                    flat_price=self.cfg.flat_price,
+                )
+            ],
+            dtype=np.float32,
+        )
+
+        ambient = self.last_scalar(
+            sample,
+            "ambient",
+        )
+
+        observation = np.concatenate(
+            [
+                self.normalize(
+                    rack_temperature,
+                    stats["T_r_mean"],
+                    stats["T_r_std"],
+                ),
+                self.normalize(
+                    return_air_temperature,
+                    stats["T_c_mean"],
+                    stats["T_c_std"],
+                ),
+                self.normalize(
+                    rack_power,
+                    stats["rack_power_mean"],
+                    stats["rack_power_std"],
+                ),
+                self.normalize(
+                    chiller_power,
+                    stats["chiller_power_mean"],
+                    stats["chiller_power_std"],
+                ),
+                self.normalize(
+                    crac_power,
+                    stats["crac_power_mean"],
+                    stats["crac_power_std"],
+                ),
+                self.normalize(
+                    cdu_power,
+                    stats["cdu_power_mean"],
+                    stats["cdu_power_std"],
+                ),
+                self.normalize(
+                    price,
+                    stats["price_mean"],
+                    stats["price_std"],
+                ),
+                self.normalize(
+                    ambient,
+                    stats["ambient_mean"],
+                    stats["ambient_std"],
+                ),
+                self.time_features(timestamp),
+            ],
+            axis=0,
+        ).astype(np.float32)
+
+        if observation.shape != (self.cfg.obs_dim,):
+            raise ValueError(
+                "Observation shape mismatch: "
+                f"expected {(self.cfg.obs_dim,)}, "
+                f"got {observation.shape}"
+            )
+
+        return observation
+
+
+
 class ActionBuilder:
     """
     将物理动作转换为原环境的 [-1, 1] 动作空间。

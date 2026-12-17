@@ -85,7 +85,7 @@ class PORResidualAgent(nn.Module):
             td_target = (rewards + (1.0 - terminals) * self.config.discount * next_values)
 
         value_1, value_2 = self.value.both(states)
-        value_loss = 0.5 * (expectile_loss(td_target - value_1, self.config.expectile,) + expectile_loss(td_target - value_2, self.config.expectile,))
+        value_loss = 0.5 * (expectile_loss(td_target - value_1, self.config.expectile,) + 0.5 * expectile_loss(td_target - value_2, self.config.expectile,))  # 0.5
         self.value_optimizer.zero_grad(set_to_none=True)
         value_loss.backward()
         self.value_optimizer.step()
@@ -106,7 +106,7 @@ class PORResidualAgent(nn.Module):
 
         guide_distribution = (self.guide_policy(states))
         guide_negative_log_likelihood = (-guide_distribution.log_prob(next_goals))
-        guide_loss = (advantage_weight* guide_negative_log_likelihood).mean()
+        guide_loss = (advantage_weight * guide_negative_log_likelihood).mean()  # advantage_weight
         self.guide_optimizer.zero_grad(set_to_none=True)
         guide_loss.backward()
         self.guide_optimizer.step()

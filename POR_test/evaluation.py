@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 from torch.utils.data import DataLoader
 
-from .por_agent_66 import PORResidualAgent
+from .por_agent import PORResidualAgent
 
 
 @torch.no_grad()

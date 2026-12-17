@@ -41,9 +41,9 @@ class PORConfig:
 
     # 数据中心奖励数值可能明显大于D4RL奖励。
     # 第一版采用较小值，后续根据advantage分布调整。
-    advantage_temperature: float = 0.01
+    advantage_temperature: float = 0.2  # 0.01
 
-    max_advantage_weight: float = 100.0
+    max_advantage_weight: float = 20.0  # 100.0
     target_ema_rate: float = 0.002
 
     value_lr: float = 1e-4
