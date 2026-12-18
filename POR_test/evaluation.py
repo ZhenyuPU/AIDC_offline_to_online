@@ -35,6 +35,7 @@ def evaluate_offline_policy(agent: PORResidualAgent,data_loader: DataLoader,) ->
         )
 
         execute_distribution = (agent.execute_policy(execute_inputs))
+        # 默认使用原始高斯均值评估行为克隆，闭环推理再进行 Clamp。
         predicted_actions = (execute_distribution.mean)
         execute_nll = (-execute_distribution.log_prob(actions))
         # 计算差值，真实目标与网络输出目标

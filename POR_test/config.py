@@ -10,6 +10,8 @@ class DataConfig:
     train_ratio: float = 0.70
     tariff_mode: str = "tou"
     clip_actions: bool = True
+    # 可复用已有实验的日期划分；None 时按随机种子划分。
+    date_split_path: Path | None = None
 
     @property
     def price_path(self):
@@ -49,6 +51,8 @@ class PORConfig:
     value_lr: float = 1e-4
     guide_lr: float = 1e-4
     execute_lr: float = 1e-4
+    # POR 默认恢复原始高斯行为克隆，tanh_gaussian 仅用于兼容已有实验。
+    execute_distribution: str = "gaussian"
 
     @property
     def goal_dim(self) -> int:

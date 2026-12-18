@@ -14,7 +14,8 @@ from policy import GaussianPolicy
 from value_functions import TwinV
 from util import return_range, set_seed, Log, sample_batch, torchify, evaluate_por
 import wandb
-import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 #从环境中获取获取数据并进行预处理
 def get_env_and_dataset(env_name, max_episode_steps, normalize):
@@ -165,7 +166,7 @@ if __name__ == '__main__':
     parser.add_argument("--type", type=str, choices=['por_r', 'por_q'], default='por_r')
     parser.add_argument("--pretrain", action='store_true')
     # parser.add_argument("--ablation_type", type=str, required=True, choices=['None', 'generlization'])
-    now = time.strftime("%Y%m%d_%H%M%S", time.localtime())
+    now = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y%m%d_%H%M%S")
     args = parser.parse_args()
 
     main(args)

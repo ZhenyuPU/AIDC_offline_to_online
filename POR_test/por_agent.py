@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 from torch import nn
 from .config import PORConfig
-from .models import GaussianPolicy, TwinValue
+from .models import GaussianPolicy, SquashedGaussianPolicy, TwinValue
 
 
 def expectile_loss(residual: torch.Tensor,expectile: float,) -> torch.Tensor:
@@ -46,11 +46,14 @@ class PORResidualAgent(nn.Module):
             hidden_layers=config.hidden_layers,
         )
 
-        self.execute_policy = GaussianPolicy(
+        if config.execute_distribution not in {"gaussian", "tanh_gaussian"}:
+            raise ValueError(f"未知 Execute 策略分布: {config.execute_distribution}")
+        self.execute_policy = SquashedGaussianPolicy(
             input_dim=(config.state_dim+ config.goal_dim),
             output_dim=config.action_dim,
             hidden_dim=config.hidden_dim,
             hidden_layers=config.hidden_layers,
+            squash_actions=config.execute_distribution == "tanh_gaussian",
         )
 
         self.value_optimizer = torch.optim.Adam(self.value.parameters(),lr=config.value_lr,)
@@ -116,6 +119,7 @@ class PORResidualAgent(nn.Module):
         # ====================================
         execute_inputs = torch.cat([states,next_goals,],dim=-1,)
         execute_distribution = (self.execute_policy(execute_inputs))
+        # 默认在原始动作空间计算高斯负对数似然。
         execute_loss = (-execute_distribution.log_prob(actions)).mean()
         self.execute_optimizer.zero_grad(set_to_none=True)
         execute_loss.backward()
@@ -190,6 +194,13 @@ class PORResidualAgent(nn.Module):
             weights_only=False,
         )
         self.load_state_dict(checkpoint["model_state_dict"])
+
+        # 旧 POR checkpoint 的 Execute 仍按原高斯分布推理和恢复训练。
+        execute_distribution = checkpoint.get("config", {}).get("execute_distribution", "gaussian")
+        if execute_distribution not in {"gaussian", "tanh_gaussian"}:
+            raise ValueError(f"未知 Execute 策略分布: {execute_distribution}")
+        self.config.execute_distribution = execute_distribution
+        self.execute_policy.squash_actions = execute_distribution == "tanh_gaussian"
 
         if load_optimizers:
             self.value_optimizer.load_state_dict(checkpoint["value_optimizer"])

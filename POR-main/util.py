@@ -1,6 +1,7 @@
 import csv
 from dataclasses import dataclass
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from email import policy
 import json
 from pathlib import Path
@@ -214,7 +215,7 @@ def load(dir, filename, env_name, network_model):
 
 
 def _gen_dir_name():
-    now_str = datetime.now().strftime('%m-%d-%y_%H.%M.%S')
+    now_str = datetime.now(ZoneInfo("Asia/Shanghai")).strftime('%m-%d-%y_%H.%M.%S')
     rand_str = ''.join(random.choices(string.ascii_lowercase, k=4))
     return f'{now_str}_{rand_str}'
 
@@ -257,7 +258,7 @@ class Log:
         self.flush = flush
 
     def write(self, message, end='\n'):
-        now_str = datetime.now().strftime('%H:%M:%S')
+        now_str = datetime.now(ZoneInfo("Asia/Shanghai")).strftime('%H:%M:%S')
         message = f'[{now_str}] ' + message
         for f in [sys.stdout, self.txt_file]:
             print(message, end=end, file=f, flush=self.flush)

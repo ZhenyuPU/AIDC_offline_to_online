@@ -5,6 +5,7 @@ import pandas as pd
 import torch
 
 from Env.env import DCThermalManagement
+from POR_test.splits import evaluation_indices
 
 
 def initialize_environment_at_index(env, month, dataset, start_index):
@@ -187,12 +188,7 @@ def replay(env, datasets, reference, mode, agent=None, split=None):
             assert len(month_ref) == len(data) - 1
 
             # 选择需要评估的时间步
-            if split is None:
-                indices = np.arange(len(month_ref))
-            else:
-                indices = np.flatnonzero(
-                    month_ref["split"].to_numpy() == split
-                )
+            indices = evaluation_indices(month_ref, split)
 
             if len(indices) == 0:
                 continue
@@ -273,7 +269,7 @@ def report(frame, cfg, mode, step, directory, splits=("train", "test")):
 
     for split in splits:
         metrics, daily = summarize(
-            frame.loc[frame["split"] == split], cfg
+            frame.iloc[evaluation_indices(frame, split)], cfg
         )
 
         daily.to_csv(
