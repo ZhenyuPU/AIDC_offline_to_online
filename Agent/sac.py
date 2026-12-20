@@ -35,8 +35,8 @@ from utils.seed import set_random_seed
 class SACNetworkConfig:
     state_dim: int = 113
     action_dim: int = 14
-    hidden_dim: int = 512
-    hidden_layers: int = 3
+    hidden_dim: int = 256
+    hidden_layers: int = 2
 
     def __post_init__(self):
         if min(self.state_dim, self.action_dim, self.hidden_dim, self.hidden_layers) <= 0:
@@ -67,10 +67,8 @@ class SACExperimentConfig:
     @classmethod
     def from_por_sac_run(cls, run_dir: str | Path | None = None,
                          project_root: Path = PROJECT_ROOT) -> SACExperimentConfig:
-        """复制对照实验环境及参数，标准 SAC 默认从随机初始化和在线经验开始。"""
-        if run_dir is None:
-            run_dir = find_por_sac_run(project_root)
-        if run_dir is None:
+        """留空时使用当前配置，指定实验目录时复用其保存的配置及日期划分。"""
+        if run_dir is None or (isinstance(run_dir, str) and not run_dir.strip()):
             config = cls()
             config.data.project_root = project_root
             config.online.output_root = project_root / "Agent" / "loggers"
@@ -283,6 +281,10 @@ class SACTrainer(PORSACTrainer):
         self._current_alpha = float(self.agent.alpha.detach().cpu())
         self._interval_episode_returns = []
         self._interval_episode_lengths = []
+        
+        self.step_history = defaultdict(list)
+        self.loss_history = defaultdict(list)
+
 
     def _save_checkpoint(self, step: int, filename: str, extra: dict[str, Any] | None = None) -> Path:
         if filename.startswith("por_sac_step_"):

@@ -281,6 +281,9 @@ class PORSACTrainer:
         self._current_alpha = float(self.agent.alpha.detach().cpu())
         self._interval_episode_returns: list[float] = []
         self._interval_episode_lengths: list[int] = []
+        
+        self.step_history: dict[str, list[Any]] = defaultdict(list)  # 每一步数据
+        self.loss_history: dict[str, list[Any]] = defaultdict(list)  # 每一步更新的网络loss
 
     def _save_config(self) -> None:
         config_dict = (
@@ -293,6 +296,14 @@ class PORSACTrainer:
                 config_dict, file, ensure_ascii=False,
                 indent=2, default=str,
             )
+            
+    def _append_step_record(self, **record: Any) -> None:
+        for key, value in record.items():
+            self.step_history[key].append(value)
+            
+    def _append_loss_record(self, **record: Any) -> None:
+        for key, value in record.items():
+            self.loss_history[key].append(value)
 
     @staticmethod
     def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -482,6 +493,18 @@ class PORSACTrainer:
             )
         display.set_activity("")
         return metrics
+    
+    def _save_step_history(self) -> None:
+        if self.step_history:
+            np.savez_compressed(
+                self.output_dir / "step_history.npz",
+                **{k: np.asarray(v) for k, v in self.step_history.items()},
+            )
+        if self.loss_history:
+            np.savez_compressed(
+                self.output_dir / "loss_history.npz",
+                **{k: np.asarray(v) for k, v in self.loss_history.items()},
+            )
 
     # 在线训练闭环
     def train(self) -> dict[str, Any]:
@@ -527,6 +550,16 @@ class PORSACTrainer:
                 self._interval_low_count += int(info["low_violation_count"])
                 self._interval_rack_count += int(info["rack_count"])
                 self.env_steps += 1
+                
+                self._append_step_record(
+                    env_step   = int(self.env_steps),
+                    episode    = int(self.episode_count),
+                    reward     = float(reward),
+                    raw_reward = float(info.get("raw_reward", reward)),
+                    cost       = float(info["energy_cost"]),
+                    high_violation_count = int(info["high_violation_count"]),
+                    low_violation_count  = int(info["low_violation_count"]),
+                )
 
                 if terminated or truncated:
                     self.episode_count += 1
@@ -554,12 +587,22 @@ class PORSACTrainer:
                 if should_update:
                     if display.activity == "Collecting online experience":
                         display.set_activity("")
-                    for _ in range(config.online.updates_per_step):
+                    for update_idx in range(config.online.updates_per_step):
                         batch = self.mixed_buffer.sample(
                             config.replay.batch_size
                         )
                         update_info = self.agent.update(batch)
                         self._accumulate_update(update_info)
+                        
+                        self._append_loss_record(
+                            env_step   = int(self.env_steps),
+                            update_idx = int(update_idx),
+                            
+                            critic_loss=float(update_info.get("critic_loss", float("nan"))),
+                            actor_loss=float(update_info.get("actor_loss", float("nan"))),
+                            alpha_loss=float(update_info.get("alpha_loss", float("nan"))),
+                            alpha=float(update_info.get("alpha", self._current_alpha)),
+                        )
 
                 display.update(self.env_steps, self._training_row())
 
@@ -590,6 +633,10 @@ class PORSACTrainer:
                 step=self.env_steps,
                 filename="final.pt",
             )
+            
+            # save the step history
+            self._save_step_history()
+            
             test_checkpoint = final_path
             test_model_step = self.env_steps
             if best_path.is_file():

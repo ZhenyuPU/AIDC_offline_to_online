@@ -31,7 +31,7 @@ class SACConfig:
     critic_hidden_layers: int = 2
 
     # 优化器
-    actor_lr: float = 1e-4
+    actor_lr: float = 3e-4
     critic_lr: float = 3e-4
     alpha_lr: float = 3e-4
 
@@ -53,36 +53,10 @@ class SACConfig:
     action_limit: float = 1.0
 
     # 梯度裁剪；None 表示不裁剪
-    grad_clip_norm: float | None = 10.0
+    grad_clip_norm: float | None = 1.0
 
     # 默认继承 Gaussian + Clamp POR 的确定性动作，迁移时按 checkpoint 自动设置。
     preserve_por_action_mean: bool = True
-
-    def __post_init__(self) -> None:
-        if self.critic_hidden_dim <= 0 or self.critic_hidden_layers <= 0:
-            raise ValueError("Critic hidden_dim / hidden_layers 必须大于 0")
-
-        for name in ("actor_lr", "critic_lr", "alpha_lr"):
-            if getattr(self, name) <= 0.0:
-                raise ValueError(f"{name} 必须大于 0")
-
-        if not 0.0 < self.discount <= 1.0:
-            raise ValueError("discount 必须在 (0, 1] 内")
-
-        if not 0.0 < self.tau <= 1.0:
-            raise ValueError("tau 必须在 (0, 1] 内")
-
-        if self.init_alpha <= 0.0:
-            raise ValueError("init_alpha 必须大于 0")
-
-        if self.log_std_min >= self.log_std_max:
-            raise ValueError("log_std_min 必须小于 log_std_max")
-
-        if self.action_limit <= 0.0:
-            raise ValueError("action_limit 必须大于 0")
-
-        if self.grad_clip_norm is not None and self.grad_clip_norm <= 0.0:
-            raise ValueError("grad_clip_norm 必须大于 0，或设为 None")
 
 
 @dataclass
@@ -93,20 +67,11 @@ class ReplayConfig:
     capacity: int = 1_000_000
 
     # 每次 SAC 更新的 batch size
-    batch_size: int = 256
+    batch_size: int = 1024
 
     # 每个 batch 中离线样本所占比例，例如 0.5 表示各一半
-    offline_ratio: float = 0.5
+    offline_ratio: float = 0.2
 
-    def __post_init__(self) -> None:
-        if self.capacity <= 0:
-            raise ValueError("capacity 必须大于 0")
-
-        if self.batch_size <= 0:
-            raise ValueError("batch_size 必须大于 0")
-
-        if not 0.0 <= self.offline_ratio <= 1.0:
-            raise ValueError("offline_ratio 必须在 [0, 1] 内")
 
 
 @dataclass
@@ -123,10 +88,10 @@ class OnlineTrainingConfig:
     episode_length: int = 960
 
     # 先收集多少条在线经验后，才开始执行 SAC 更新
-    online_warmup_steps: int = 1_000
+    online_warmup_steps: int = 10_000
 
     # 在环境交互前，仅用离线数据对 Critic 做 warm-up 的梯度步数
-    critic_warmup_updates: int = 1_000
+    critic_warmup_updates: int = 10_000
 
     # 每隔多少个环境步执行一次参数更新
     update_interval: int = 1
