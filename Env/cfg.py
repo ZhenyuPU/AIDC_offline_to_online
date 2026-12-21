@@ -89,6 +89,9 @@ class EnvConfig:
     # Chiller
     # =========================
     chiller_cop: float = 2.0 #冷水机的制冷系数cop 算功耗用的
+    # 旧实验配置缺少该字段，保留其原始计算口径。新 SAC 使用经历史数据
+    # 核对的 0.75 下限，防止多项式外推至零或负 COP。
+    crac_cop_min: float = 0.05
 
     # =========================
     # Observation normalization #定义个状态变量在归一化时候需要的均值和标准差
@@ -118,3 +121,27 @@ class EnvConfig:
         "ambient_mean": 20.0,
         "ambient_std": 10.0,
     })
+
+    @property
+    def base_observation_dim(self) -> int:
+        return 2 * self.n_rack + self.n_crac + 9
+
+    @property
+    def include_previous_action(self) -> bool:
+        return self.obs_dim == self.base_observation_dim + self.action_dim
+
+    def normalize_physical_action(self, action: np.ndarray) -> np.ndarray:
+        """按现有物理动作边界归一化，保留历史实测的边界外取值。"""
+        lower = np.array(
+            [self.fan_speed_min] * self.n_crac
+            + [self.sup_air_temp_min] * self.n_crac
+            + [self.wat_speed_min, self.sup_wat_temp_min],
+            dtype=np.float32,
+        )
+        upper = np.array(
+            [self.fan_speed_max] * self.n_crac
+            + [self.sup_air_temp_max] * self.n_crac
+            + [self.wat_speed_max, self.sup_wat_temp_max],
+            dtype=np.float32,
+        )
+        return 2.0 * (np.asarray(action, dtype=np.float32) - lower) / (upper - lower) - 1.0

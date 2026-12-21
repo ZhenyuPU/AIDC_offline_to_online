@@ -557,10 +557,8 @@ def _resolve_configs(
     if data_config is None:
         data_config = DataConfig(project_root=PROJECT_ROOT)
 
-    if env_cfg.obs_dim != 113:
-        raise ValueError(
-            f"当前环境实现要求 obs_dim=113，收到: {env_cfg.obs_dim}"
-        )
+    if env_cfg.obs_dim not in (env_cfg.base_observation_dim, env_cfg.base_observation_dim + env_cfg.action_dim):
+        raise ValueError(f"不支持的观测维度: {env_cfg.obs_dim}")
 
     if env_cfg.action_dim != 14:
         raise ValueError(
@@ -611,6 +609,42 @@ def create_train_env(
         reward_scale=reward_scale,
         bundle=bundle,
     )
+
+
+def estimate_online_observation_stats(
+    env: POROnlineEnvironment, steps: int = 4096, seed: int = 42,
+) -> dict[str, float]:
+    """仅在训练集环境随机探索，使用原始物理观测估计固定归一化参数。"""
+    if env.split != "train" or steps <= 0:
+        raise ValueError("在线统计量需要正数步数和 train 环境")
+    rng = np.random.default_rng(seed)
+    keys = (
+        "T_r", "T_c", "rack_power", "chiller_power", "crac_power",
+        "cdu_power", "price", "ambient",
+    )
+    samples = {key: [] for key in keys}
+    env.reset(seed=seed)
+    for _ in range(steps):
+        raw = env.get_raw_observation()
+        for key in keys:
+            values = np.asarray(raw[key], dtype=np.float64).reshape(-1)
+            if not np.isfinite(values).all():
+                raise ValueError(f"在线观测校准遇到非有限值: {key}")
+            samples[key].append(values.copy())
+        action = rng.uniform(-1.0, 1.0, env.cfg.action_dim).astype(np.float32)
+        _, reward, terminated, truncated, _ = env.step(action)
+        if not np.isfinite(reward) or terminated:
+            raise ValueError("在线观测校准遇到非有限环境状态")
+        if truncated:
+            env.reset()
+
+    stats = dict(env.cfg.obs_stats)
+    for key, values in samples.items():
+        values = np.concatenate(values)
+        mean, std = float(values.mean()), float(values.std())
+        stats[f"{key}_mean"] = mean
+        stats[f"{key}_std"] = std if std > 1e-6 else stats[f"{key}_std"]
+    return stats
 
 
 def create_validation_env(

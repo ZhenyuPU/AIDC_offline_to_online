@@ -74,6 +74,7 @@ class SACAgent(nn.Module):
 
         self.por_config = por_config
         self.sac_config = sac_config
+        self._online_update_count = 0
         target_device = torch.device(device)
 
         # ------------------------------------------------------------------
@@ -92,6 +93,10 @@ class SACAgent(nn.Module):
         self.target_critic = copy.deepcopy(self.critic)
         self.target_critic.requires_grad_(False)
         
+        # 冻结预训练 POR 的 guide_policy
+        if getattr(sac_config, "freeze_guide_policy", False):
+            self.actor.guide_policy.requires_grad_(False)
+    
         # ------------------------------------------------------------------
         # 优化器
         # ------------------------------------------------------------------
@@ -155,6 +160,20 @@ class SACAgent(nn.Module):
     # ------------------------------------------------------------------
     # 预训练 POR 加载
     # ------------------------------------------------------------------
+    @staticmethod
+    def _upgrade_legacy_log_std(
+        state_dict: Mapping[str, torch.Tensor],
+        expected_state: Mapping[str, torch.Tensor],
+        prefix: str,
+    ) -> tuple[Mapping[str, torch.Tensor], bool]:
+        """旧权重缺少整个方差残差层时，补上零参数以保持原分布。"""
+        keys = (prefix + "log_std_network.weight", prefix + "log_std_network.bias")
+        if all(key in expected_state for key in keys) and all(key not in state_dict for key in keys):
+            upgraded = dict(state_dict)
+            upgraded.update({key: torch.zeros_like(expected_state[key]) for key in keys})
+            return upgraded, True
+        return state_dict, False
+
     def load_pretrained_por(self, path: str | Path, strict: bool = True,) -> dict[str, Any]:
         """只加载 POR checkpoint 中的 Guide / Execute 参数。
 
@@ -197,6 +216,9 @@ class SACAgent(nn.Module):
             if key.startswith("guide_policy.") 
             or key.startswith("execute_policy.")
         }
+        compatible, upgraded = self._upgrade_legacy_log_std(
+            compatible, actor_state, "execute_policy.",
+        )
 
         missing_keys = [key for key in actor_state if key not in compatible]
         unexpected_keys = [key for key in compatible if key not in actor_state]
@@ -213,6 +235,9 @@ class SACAgent(nn.Module):
             if key in compatible
         }
         self.actor.load_state_dict(filtered_state, strict=strict)
+        
+        if getattr(self.sac_config, "freeze_guide_policy", False):
+            self.actor.guide_policy.requires_grad_(False)
 
         # 新版 POR 的 Execute 已在 tanh 前的空间训练，直接迁移其高斯参数。
         preserve_mean = execute_distribution == "gaussian"
@@ -225,9 +250,10 @@ class SACAgent(nn.Module):
         return {
             "path": str(path),
             "step": int(step) if step is not None else None,
-            "loaded_keys": len(filtered_state),
+            "loaded_keys": len(filtered_state) - (2 if upgraded else 0),
             "execute_distribution": execute_distribution,
             "preserve_por_action_mean": preserve_mean,
+            "state_dependent_log_std": self.sac_config.state_dependent_log_std,
         }
         
     
@@ -339,14 +365,25 @@ class SACAgent(nn.Module):
             target_q = rewards + (1.0 - terminals) * self.sac_config.discount * next_q
 
         q1, q2 = self.critic(states, actions)
-        critic_loss = 0.5 * (F.mse_loss(q1, target_q) + F.mse_loss(q2, target_q))
+        # 使用hubber loss
+        delta = float(self.sac_config.huber_delta)
+        if self.sac_config.critic_loss_type == "huber":
+            q1_loss = F.huber_loss(q1, target_q, delta=delta)
+            q2_loss = F.huber_loss(q2, target_q, delta=delta)
+        elif self.sac_config.critic_loss_type == "mse":
+            q1_loss = F.mse_loss(q1, target_q)
+            q2_loss = F.mse_loss(q2, target_q)
+        else:
+            raise ValueError(f"未知 critic_loss_type: {self.sac_config.critic_loss_type!r}")
+        critic_loss = 0.5 * (q1_loss + q2_loss)
         self.critic_optimizer.zero_grad(set_to_none=True)
         critic_loss.backward()
         self._clip_gradients(self.critic.parameters())
         self.critic_optimizer.step()
-
+        td_error = (q1.detach() - target_q.detach()).abs()
         return {
             "critic_loss": float(critic_loss.detach().cpu()),
+            "td_abs_mean": float(td_error.mean().cpu()),  # 新增
             "q1_mean": float(q1.detach().mean().cpu()),
             "q2_mean": float(q2.detach().mean().cpu()),
             "target_q_mean": float(target_q.detach().mean().cpu()),
@@ -431,16 +468,27 @@ class SACAgent(nn.Module):
     # 完整 SAC 更新
     # ------------------------------------------------------------------
     def update(self, batch: Mapping[str, torch.Tensor],) -> dict[str, float]:
+        interval = self.sac_config.actor_update_interval
+        if not isinstance(interval, int) or interval < 1:
+            raise ValueError("actor_update_interval 必须为正整数")
+
         prepared_batch = self._prepare_batch(batch)
-        critic_info = self.update_critic(prepared_batch)
-        actor_info, log_probs = self._update_actor_from_states(prepared_batch["observations"])
-        alpha_info = self.update_alpha(log_probs=log_probs)
+        info = self.update_critic(prepared_batch)
+        self._online_update_count += 1
+
+        # Critic 每次更新；Actor 和 Alpha 每隔 interval 次 Critic 更新一次。
+        if self._online_update_count % interval == 0:
+            actor_info, log_probs = self._update_actor_from_states(prepared_batch["observations"])
+            info.update(actor_info)
+            info.update(self.update_alpha(log_probs=log_probs))
+            info["actor_updated"] = 1.0
+        else:
+            # 跳过的 Actor/Alpha loss 不参与均值，Alpha 数值仍持续记录。
+            info["alpha"] = float(self.alpha.detach().cpu())
+            info["actor_updated"] = 0.0
+
         self.update_target()
-        return {
-            **critic_info,
-            **actor_info,
-            **alpha_info,
-        }
+        return info
     
     
     # ------------------------------------------------------------------
@@ -462,6 +510,7 @@ class SACAgent(nn.Module):
                 self.critic_optimizer.state_dict()
             ),
             "target_entropy": self.target_entropy,
+            "online_update_count": self._online_update_count,
             "extra": extra or {},
         }
 
@@ -481,7 +530,11 @@ class SACAgent(nn.Module):
                 "请确认这是 POR-SAC 的 checkpoint"
             )
 
-        self.load_state_dict(checkpoint["agent_state_dict"])
+        agent_state, upgraded = self._upgrade_legacy_log_std(
+            checkpoint["agent_state_dict"], self.state_dict(), "actor.execute_policy.",
+        )
+        self.load_state_dict(agent_state)
+        self._online_update_count = int(checkpoint.get("online_update_count", 0))
 
         # 老版 SAC checkpoint 没有均值转换，恢复其原有动作语义。
         preserve_mean = bool(checkpoint.get("sac_config", {}).get("preserve_por_action_mean", False))
@@ -491,7 +544,27 @@ class SACAgent(nn.Module):
 
         if load_optimizers:
             if "actor_optimizer_state_dict" in checkpoint:
-                self.actor_optimizer.load_state_dict(checkpoint["actor_optimizer_state_dict"])
+                optimizer_state = checkpoint["actor_optimizer_state_dict"]
+                if upgraded:
+                    # 旧版 Adam 参数顺序与新版相同，残差层的两个参数追加在末尾。
+                    # 保留历史动量，新参数在首次梯度更新时创建 Adam 状态。
+                    groups = optimizer_state["param_groups"]
+                    current_groups = self.actor_optimizer.state_dict()["param_groups"]
+                    if (
+                        len(groups) != 1
+                        or len(current_groups) != 1
+                        or len(current_groups[0]["params"]) != len(groups[0]["params"]) + 2
+                    ):
+                        raise ValueError("旧 POR-SAC Actor 优化器的参数结构不匹配")
+                    params = groups[0]["params"]
+                    first_new_id = max(params) + 1
+                    optimizer_state = {
+                        **optimizer_state,
+                        "param_groups": [
+                            {**groups[0], "params": [*params, first_new_id, first_new_id + 1]}
+                        ],
+                    }
+                self.actor_optimizer.load_state_dict(optimizer_state)
 
             if "critic_optimizer_state_dict" in checkpoint:
                 self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer_state_dict"])

@@ -73,6 +73,12 @@ class DCThermalManagement(gym.Env):
         self.cfg = cfg
         self.T = cfg.T
         self.obs_stats = cfg.obs_stats
+        if cfg.obs_dim not in (cfg.base_observation_dim, cfg.base_observation_dim + cfg.action_dim):
+            raise ValueError(f"Unsupported observation dimension: {cfg.obs_dim}")
+        if cfg.include_previous_action and cfg.T < 2:
+            raise ValueError("Previous action observation requires T >= 2")
+        if not math.isfinite(cfg.crac_cop_min) or cfg.crac_cop_min <= 0:
+            raise ValueError("crac_cop_min must be finite and positive")
 
         self.tariff_mode = str(
             getattr(cfg, "tariff_mode", "tou")
@@ -244,7 +250,19 @@ class DCThermalManagement(gym.Env):
         time_obs = self._get_time_features()    #获取时间特征 将当前时间转换为周期性特征，使用正弦和余弦函数表示时间的循环性质，在强化学习中有助于捕捉时间相关的模式
         #将所有归一化后的状态信息拼接成一个一维数组，作为智能体的观测向量
         obs = np.concatenate([T_r, T_c, rack_power, chiller_power, crac_power, cdu_power, price_t, ambient, time_obs])
+        if self.cfg.include_previous_action:
+            obs = np.concatenate([obs, self.cfg.normalize_physical_action(self._previous_physical_action())])
         return obs.astype(np.float32)
+
+    def _previous_physical_action(self):
+        # 历史窗口末尾是当前控制时刻的占位量，倒数第二项是 t-1 的实际动作。
+        # reset 使用实测历史；step 后窗口滑动，倒数第二项成为刚执行的动作。
+        return np.concatenate([
+            self.fan_speed_hist[-2].cpu().numpy().reshape(-1),
+            self.T_air_sup_hist[-2].cpu().numpy().reshape(-1),
+            self.V_wat_sup_hist[-2].cpu().numpy().reshape(-1),
+            self.T_wat_sup_hist[-2].cpu().numpy().reshape(-1),
+        ])
     
     
     def _get_time_features(self):   #将当前时间转换为周期性特征，使用正弦和余弦函数表示时间的循环性质，在强化学习中有助于捕捉时间相关的模式
@@ -304,10 +322,15 @@ class DCThermalManagement(gym.Env):
         T_wat = scale(action[2*n+1:2*n+2], self.cfg.sup_wat_temp_min, self.cfg.sup_wat_temp_max)
 
         #读取上一时刻实际采用的物理控制量，用于计算动作平滑性惩罚
-        fan_prev = self.fan_speed_hist[-1].cpu().numpy()
-        T_air_prev = self.T_air_sup_hist[-1].cpu().numpy()
-        V_wat_prev = self.V_wat_sup_hist[-1].cpu().numpy()
-        T_wat_prev = self.T_wat_sup_hist[-1].cpu().numpy()
+        if self.cfg.include_previous_action:
+            fan_prev, T_air_prev, V_wat_prev, T_wat_prev = np.split(
+                self._previous_physical_action(), [n, 2*n, 2*n+1]
+            )
+        else:
+            fan_prev = self.fan_speed_hist[-1].cpu().numpy()
+            T_air_prev = self.T_air_sup_hist[-1].cpu().numpy()
+            V_wat_prev = self.V_wat_sup_hist[-1].cpu().numpy()
+            T_wat_prev = self.T_wat_sup_hist[-1].cpu().numpy()
 
         fan_change = (fan-fan_prev) / (self.cfg.fan_speed_max-self.cfg.fan_speed_min)
         T_air_change = (T_air-T_air_prev) / (self.cfg.sup_air_temp_max-self.cfg.sup_air_temp_min)
@@ -634,7 +657,7 @@ class DCThermalManagement(gym.Env):
             + b4 * T_air_t ** 2
             + b5 * T_amb_t * T_air_t
         )
-        COP = torch.clamp(COP, min = 0.05)
+        COP = torch.clamp(COP, min=self.cfg.crac_cop_min)
         # 制冷功耗
         P_cooling = torch.sum(Q_air / COP) / 1000.0
         return (P_fan + P_cooling).reshape(1)

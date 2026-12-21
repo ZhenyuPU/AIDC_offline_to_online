@@ -1,133 +1,173 @@
-"""
-SB3 DDPG在数据中心温度控制项目中的创建入口。
+"""标准 DDPG，使用与 SAC 一致的环境、在线经验池和评估流程。"""
 
-本文件负责：
-1. 定义Actor/Critic网络结构；
-2. 设置DDPG经验回放、目标网络和动作噪声参数；
-3. 创建及加载DDPG模型；
-4. 提供整个训练过程的环境交互进度条。
-"""
+from __future__ import annotations
 
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-import numpy as np
 import torch
-from tqdm.auto import tqdm
+from torch import nn
+from torch.nn import functional as F
 
-from stable_baselines3 import DDPG
-from stable_baselines3.common.callbacks import BaseCallback
-from stable_baselines3.common.noise import (OrnsteinUhlenbeckActionNoise,)
+from Agent.td3 import TD3Agent, TD3ExperimentConfig, TD3NetworkConfig, TD3Trainer
+from Env.cfg import EnvConfig
+from POR_SAC.config import PROJECT_ROOT, OnlineTrainingConfig, PORSACDataConfig, ReplayConfig
+from POR_TD3.config import TD3Config
+from POR_test.models import build_mlp
 
 
-class TrainingProgressCallback(BaseCallback):
-    """显示DDPG训练过程的环境交互进度。"""
+@dataclass
+class DDPGNetworkConfig(TD3NetworkConfig):
+    """与 SAC、TD3 使用相同的 MLP 隐藏层配置。"""
 
-    def __init__(self, requested_timesteps, verbose=0):
-        super().__init__(verbose)
-        self.requested_timesteps = int(requested_timesteps)
-        self.progress_bar = None
-        self.start_timesteps = 0
-        self.last_timesteps = 0
 
-    def _on_training_start(self):
-        self.start_timesteps = int(self.model.num_timesteps)
-        self.last_timesteps = self.start_timesteps
-        self.progress_bar = tqdm(
-            total=self.requested_timesteps,
-            desc="DDPG training",
-            unit="step",
-            dynamic_ncols=True,
+@dataclass
+class DDPGConfig(TD3Config):
+    """DDPG 使用单 Critic，每次更新 Actor 和两个目标网络。"""
+
+    actor_lr: float = 1e-4
+    critic_lr: float = 1e-4
+    policy_delay: int = 1
+    target_policy_noise: float = 0.0
+    target_noise_clip: float = 0.0
+    preserve_por_action_mean: bool = False
+
+    def __post_init__(self):
+        super().__post_init__()
+        if self.policy_delay != 1 or self.target_policy_noise != 0:
+            raise ValueError("DDPG 每次更新 Actor，且目标动作不添加噪声")
+
+
+@dataclass
+class DDPGExperimentConfig:
+    env: EnvConfig = field(default_factory=lambda: EnvConfig(obs_dim=127, crac_cop_min=0.75))
+    data: PORSACDataConfig = field(default_factory=lambda: PORSACDataConfig(project_root=PROJECT_ROOT))
+    network: DDPGNetworkConfig | None = None
+    ddpg: DDPGConfig = field(default_factory=DDPGConfig)
+    replay: ReplayConfig = field(default_factory=lambda: ReplayConfig(capacity=100_000, offline_ratio=0.0))
+    online: OnlineTrainingConfig = field(default_factory=lambda: OnlineTrainingConfig(
+        critic_warmup_updates=0, output_root=PROJECT_ROOT / "Agent" / "loggers",
+    ))
+    reference_run: Path | None = None
+    observation_calibration_steps: int = 4096
+
+    def __post_init__(self):
+        if self.network is None:
+            self.network = DDPGNetworkConfig(state_dim=self.env.obs_dim, action_dim=self.env.action_dim)
+        if self.observation_calibration_steps < 0:
+            raise ValueError("observation_calibration_steps 必须不小于 0")
+
+    @classmethod
+    def from_por_sac_run(cls, run_dir=None, project_root: Path = PROJECT_ROOT):
+        source = TD3ExperimentConfig.from_por_sac_run(run_dir, project_root)
+        algorithm = asdict(source.td3)
+        algorithm.update(policy_delay=1, target_policy_noise=0.0, target_noise_clip=0.0)
+        return cls(
+            env=source.env, data=source.data,
+            network=DDPGNetworkConfig(**asdict(source.network)),
+            ddpg=DDPGConfig(**algorithm),
+            replay=source.replay, online=source.online,
+            reference_run=source.reference_run,
+            observation_calibration_steps=source.observation_calibration_steps,
         )
 
-    def _on_step(self):
-        current_timesteps = int(self.model.num_timesteps)
-        increment = current_timesteps - self.last_timesteps
-
-        if increment > 0:
-            remaining = self.requested_timesteps - self.progress_bar.n
-            self.progress_bar.update(min(increment, max(remaining, 0)))
-            self.last_timesteps = current_timesteps
-
-        if len(self.model.ep_info_buffer) > 0:
-            mean_reward = np.mean(
-                [episode["r"] for episode in self.model.ep_info_buffer]
-            )
-            self.progress_bar.set_postfix(
-                mean_reward=f"{mean_reward:.2f}",
-                replay_size=self.model.replay_buffer.size(),
-                refresh=False,
-            )
-
-        return True
-
-    def _on_training_end(self):
-        if self.progress_bar is not None:
-            self.progress_bar.close()
+    def to_dict(self):
+        return asdict(self)
 
 
-def create_ddpg_agent(
-    env,
-    tensorboard_log,
-    seed=42,
-    device="cpu",
-):
-    """创建适用于连续14维动作空间的SB3 DDPG智能体。"""
+class DDPGCritic(nn.Module):
+    """单一 Q(s, a) 网络。"""
 
-    action_dimension = int(env.action_space.shape[-1])
+    def __init__(self, state_dim, action_dim, hidden_dim=256, hidden_layers=2):
+        super().__init__()
+        self.q_network = build_mlp(state_dim + action_dim, 1, hidden_dim, hidden_layers)
 
-    # 环境动作已归一化到[-1, 1]，0.1表示标准差为动作范围的5%。
-    action_noise = (
-        OrnsteinUhlenbeckActionNoise(
-            mean=np.zeros(action_dimension,dtype=np.float32,),
-            # 从0.1降低到0.05
-            sigma=0.1 * np.ones(action_dimension,dtype=np.float32,),
-            theta=0.15,
-            dt=1e-2,
-        )
-    )
-
-    policy_kwargs = {
-        "activation_fn": torch.nn.ReLU,
-        "net_arch": {
-            "pi": [256, 256],
-            "qf": [256, 256],
-        },
-    }
-
-    model = DDPG(
-        policy="MlpPolicy",
-        env=env,
-        learning_rate=3e-4,
-        buffer_size=300_000,
-        learning_starts=30_000,
-        batch_size=1024,
-        tau=0.005,
-        gamma=0.99,
-        train_freq=(1, "step"),
-        gradient_steps=1,
-
-        n_steps=5,
-
-        action_noise=action_noise,
-        policy_kwargs=policy_kwargs,
-        tensorboard_log=str(tensorboard_log),
-        seed=seed,
-        device=device,
-        verbose=1,
-    )
-
-    return model
+    def forward(self, states, actions):
+        return self.q_network(torch.cat([states, actions], dim=-1)).squeeze(-1)
 
 
-def load_ddpg_agent(
-    model_path,
-    env=None,
-    device="cpu",
-):
-    """加载训练完成的DDPG模型。"""
+class DDPGAgent(TD3Agent):
+    """确定性策略梯度，复用动作探索、目标网络软更新与 checkpoint 接口。"""
 
-    return DDPG.load(
-        Path(model_path),
-        env=env,
-        device=device,
-    )
+    algorithm = "ddpg"
+    critic_class = DDPGCritic
+
+    def __init__(self, network_config: DDPGNetworkConfig, ddpg_config: DDPGConfig,
+                 device: str | torch.device = "cpu"):
+        ddpg_config.__post_init__()
+        super().__init__(network_config, ddpg_config, device)
+        self.ddpg_config = ddpg_config
+
+    def update_critic(self, batch):
+        batch = self._prepare_batch(batch)
+        config = self.ddpg_config
+        with torch.no_grad():
+            next_actions = self.target_actor(batch["next_observations"])
+            next_q = self.target_critic(batch["next_observations"], next_actions)
+            target_q = batch["rewards"] + (1.0 - batch["terminals"]) * config.discount * next_q
+
+        q = self.critic(batch["observations"], batch["actions"])
+        if config.critic_loss_type == "huber":
+            critic_loss = F.huber_loss(q, target_q, delta=config.huber_delta)
+        else:
+            critic_loss = F.mse_loss(q, target_q)
+        self.critic_optimizer.zero_grad(set_to_none=True)
+        critic_loss.backward()
+        self._clip_gradients(self.critic.parameters())
+        self.critic_optimizer.step()
+        return {
+            "critic_loss": critic_loss.item(),
+            "td_abs_mean": (q.detach() - target_q).abs().mean().item(),
+            "q1_mean": q.detach().mean().item(),
+            "target_q_mean": target_q.mean().item(),
+        }
+
+    def _update_actor_from_states(self, states):
+        actions = self.actor(states)
+        self.critic.requires_grad_(False)
+        try:
+            q = self.critic(states, actions)
+            actor_loss = -q.mean()
+            self.actor_optimizer.zero_grad(set_to_none=True)
+            actor_loss.backward()
+            self._clip_gradients(self.actor.parameters())
+            self.actor_optimizer.step()
+        finally:
+            self.critic.requires_grad_(True)
+        return {"actor_loss": actor_loss.item(), "actor_q_mean": q.detach().mean().item()}, actions.detach()
+
+
+class DDPGTrainer(TD3Trainer):
+    """复用确定性策略的在线训练、验证与最终测试流程。"""
+
+    algorithm = "ddpg"
+    agent_class = DDPGAgent
+
+
+def main():
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Standard DDPG comparison training")
+    parser.add_argument("--reference-run", type=Path)
+    parser.add_argument("--run-name", default="ddpg")
+    parser.add_argument("--total-env-steps", type=int)
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    parser.add_argument("--recent-ratio", type=float)
+    parser.add_argument("--recent-window", type=int)
+    args = parser.parse_args()
+    config = DDPGExperimentConfig.from_por_sac_run(args.reference_run)
+    config.online.device = args.device
+    if args.total_env_steps is not None:
+        config.online.total_env_steps = args.total_env_steps
+    if args.recent_ratio is not None:
+        config.replay.recent_ratio = args.recent_ratio
+    if args.recent_window is not None:
+        config.replay.recent_window = args.recent_window
+    trainer = DDPGTrainer(config, run_name=args.run_name)
+    print("Output directory:", trainer.output_dir, flush=True)
+    result = trainer.train()
+    print("Test checkpoint:", result["test_checkpoint"])
+
+
+if __name__ == "__main__":
+    main()

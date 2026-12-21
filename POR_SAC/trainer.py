@@ -150,6 +150,7 @@ class PORSACTrainer:
         run_name: str | None = None,
     ) -> None:
         self.config = config
+        config.replay.__post_init__()
         set_random_seed(config.online.seed)
         self.device = torch.device(config.online.device)
 
@@ -241,6 +242,8 @@ class PORSACTrainer:
             capacity=config.replay.capacity,
             state_dim=config.por.state_dim,
             action_dim=config.por.action_dim,
+            recent_ratio=config.replay.recent_ratio,
+            recent_window=config.replay.recent_window,
         )
         self.mixed_buffer = MixedReplayBuffer(
             offline_dataset=self.offline_dataset,
@@ -387,6 +390,7 @@ class PORSACTrainer:
             "step": int(self.env_steps),
             "episode_count": int(self.episode_count),
             "online_buffer_size": int(self.online_buffer.size),
+            "offline_ratio": float(self.mixed_buffer.offline_ratio),
             "mean_alpha": self._current_alpha,
         }
         if self._interval_reward_count > 0:
@@ -587,11 +591,16 @@ class PORSACTrainer:
                 if should_update:
                     if display.activity == "Collecting online experience":
                         display.set_activity("")
+                    self.mixed_buffer.offline_ratio = config.replay.offline_ratio_at_step(
+                        self.env_steps, config.online.online_warmup_steps,
+                    )
                     for update_idx in range(config.online.updates_per_step):
                         batch = self.mixed_buffer.sample(
                             config.replay.batch_size
                         )
                         update_info = self.agent.update(batch)
+                        update_info["offline_ratio"] = self.mixed_buffer.last_offline_fraction
+                        update_info["recent_online_fraction"] = self.mixed_buffer.last_recent_online_fraction
                         self._accumulate_update(update_info)
                         
                         self._append_loss_record(
@@ -602,6 +611,9 @@ class PORSACTrainer:
                             actor_loss=float(update_info.get("actor_loss", float("nan"))),
                             alpha_loss=float(update_info.get("alpha_loss", float("nan"))),
                             alpha=float(update_info.get("alpha", self._current_alpha)),
+                            actor_updated=int(update_info["actor_updated"]),
+                            offline_ratio=float(update_info["offline_ratio"]),
+                            recent_online_fraction=float(update_info["recent_online_fraction"]),
                         )
 
                 display.update(self.env_steps, self._training_row())

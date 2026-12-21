@@ -62,6 +62,8 @@ class OnlineReplayBuffer:
         capacity: int,
         state_dim: int,
         action_dim: int,
+        recent_ratio: float = 0.0,
+        recent_window: int = 2048,
     ) -> None:
         self.capacity = int(capacity)
         self.state_dim = int(state_dim)
@@ -73,6 +75,16 @@ class OnlineReplayBuffer:
             raise ValueError("state_dim 必须大于 0")
         if self.action_dim <= 0:
             raise ValueError("action_dim 必须大于 0")
+        if not 0.0 <= recent_ratio <= 1.0:
+            raise ValueError("recent_ratio 必须在 [0, 1] 内")
+        if not isinstance(recent_window, int) or recent_window <= 0:
+            raise ValueError("recent_window 必须为正整数")
+        if recent_ratio > 0 and recent_window > self.capacity:
+            raise ValueError("启用近期采样时，recent_window 不能超过 capacity")
+
+        self.recent_ratio = float(recent_ratio)
+        self.recent_window = recent_window
+        self.last_recent_fraction = float("nan")
 
         self.observations = torch.empty(
             (self.capacity, self.state_dim),
@@ -168,9 +180,10 @@ class OnlineReplayBuffer:
         self,
         batch_size: int,
     ) -> dict[str, torch.Tensor]:
-        """随机采样一个 batch。
+        """随机采样一个 batch，可按写入时间分层采样。
 
-        当 batch_size > size 时允许有放回采样。
+        启用 recent_ratio 时，近期组与更早的在线经验组独立有放回采样。
+        经验不足一个近期窗口时，从全部已有经验采样。
         """
         batch_size = int(batch_size)
 
@@ -180,11 +193,25 @@ class OnlineReplayBuffer:
         if self._size == 0:
             raise RuntimeError("OnlineReplayBuffer 为空，无法采样")
 
-        indices = torch.randint(
-            low=0,
-            high=self._size,
-            size=(batch_size,),
-        )
+        if self.recent_ratio == 0.0:
+            indices = torch.randint(0, self._size, (batch_size,))
+            self.last_recent_fraction = float("nan")
+        else:
+            # 逻辑索引 0 对应最早经验，size-1 对应最近经验。
+            # 满池后 _ptr 指向最早经验，未满时最早经验仍在索引 0。
+            recent_size = min(self.recent_window, self._size)
+            historical_size = self._size - recent_size
+            n_recent = round(batch_size * self.recent_ratio) if historical_size else batch_size
+            n_historical = batch_size - n_recent
+            recent_indices = torch.randint(historical_size, self._size, (n_recent,))
+            if n_historical:
+                historical_indices = torch.randint(0, historical_size, (n_historical,))
+                logical_indices = torch.cat((recent_indices, historical_indices))
+                logical_indices = logical_indices[torch.randperm(batch_size)]
+            else:
+                logical_indices = recent_indices
+            indices = (self._ptr - self._size + logical_indices) % self.capacity
+            self.last_recent_fraction = n_recent / batch_size
 
         return {
             "observations": self.observations[indices],
@@ -197,6 +224,7 @@ class OnlineReplayBuffer:
     def clear(self) -> None:
         self._ptr = 0
         self._size = 0
+        self.last_recent_fraction = float("nan")
 
 
 
@@ -227,6 +255,8 @@ class MixedReplayBuffer:
         self.offline_dataset = offline_dataset
         self.online_buffer = online_buffer
         self.offline_ratio = float(offline_ratio)
+        self.last_offline_fraction = 0.0
+        self.last_recent_online_fraction = float("nan")
 
         self._offline_data: dict[str, torch.Tensor] | None = None
         self._offline_size = 0
@@ -311,6 +341,8 @@ class MixedReplayBuffer:
         # 避免浮点取整后出现 n_offline > batch_size
         n_offline = max(0, min(batch_size, n_offline))
         n_online = batch_size - n_offline
+        self.last_offline_fraction = n_offline / batch_size
+        self.last_recent_online_fraction = float("nan")
 
         parts: list[dict[str, torch.Tensor]] = []
 
@@ -323,6 +355,7 @@ class MixedReplayBuffer:
                     "需要采样在线经验，但 OnlineReplayBuffer 为空"
                 )
             parts.append(self.online_buffer.sample(n_online))
+            self.last_recent_online_fraction = self.online_buffer.last_recent_fraction
 
         if len(parts) == 1:
             batch = {

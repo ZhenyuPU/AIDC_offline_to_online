@@ -65,7 +65,7 @@ class TrainingConfig:
     device: str = "cpu"
 
     batch_size: int = 256
-    train_steps: int = 10000
+    train_steps: int = 100000
 
     log_interval: int = 100
     evaluation_interval: int = 100

@@ -31,13 +31,13 @@ class SACConfig:
     critic_hidden_layers: int = 2
 
     # 优化器
-    actor_lr: float = 3e-4
-    critic_lr: float = 3e-4
-    alpha_lr: float = 3e-4
+    actor_lr: float = 1e-4
+    critic_lr: float = 1e-4
+    alpha_lr: float = 1e-4
 
     # RL 参数
     discount: float = 0.99
-    tau: float = 0.005          # Target Critic 软更新系数
+    tau: float = 0.01          # Target Critic 软更新系数
 
     # 熵正则
     init_alpha: float = 0.2
@@ -48,17 +48,28 @@ class SACConfig:
     # 与 POR GaussianPolicy 保持一致的 log_std 范围
     log_std_min: float = -5.0
     log_std_max: float = 2.0
+    # Execute 的全局 log_std 加上由状态和 goal 预测的残差。
+    state_dependent_log_std: bool = True
 
     # 环境动作空间为 [-1, 1]
     action_limit: float = 1.0
 
     # 梯度裁剪；None 表示不裁剪
-    grad_clip_norm: float | None = 1.0
+    grad_clip_norm: float | None = 20.0
 
     # 默认继承 Gaussian + Clamp POR 的确定性动作，迁移时按 checkpoint 自动设置。
     preserve_por_action_mean: bool = True
 
+    # 每多少次在线 Critic 更新，执行一次 Actor 和 Alpha 更新。1 保留原 SAC 行为。
+    actor_update_interval: int = 5
+    
+    # Critic loss 类型与 Huber delta
+    critic_loss_type: str = "mse"   # "mse" 或 "huber"
+    huber_delta: float = 1.0          # |TD error| < delta 用平方，超过则线性
 
+    # 是否冻结预训练POR的guide_policy
+    freeze_guide_policy: bool = False
+    
 @dataclass
 class ReplayConfig:
     """在线经验池与离线/在线混合采样配置。"""
@@ -69,9 +80,36 @@ class ReplayConfig:
     # 每次 SAC 更新的 batch size
     batch_size: int = 1024
 
-    # 每个 batch 中离线样本所占比例，例如 0.5 表示各一半
+    # 每个 batch 中离线样本的初始比例，例如 0.5 表示各一半。
     offline_ratio: float = 0.2
+    # 在线经验预热结束后，用多少个环境步将离线比例线性降至 0。
+    # 0 保留固定比例，便于复用旧实验配置。
+    offline_ratio_decay_steps: int = 0
 
+    # 在线样本中近期经验的占比；0 保留原有均匀采样方式。
+    recent_ratio: float = 0.0
+    # 按写入顺序定义最近的 transition 数量。
+    recent_window: int = 2048
+
+    def __post_init__(self) -> None:
+        if not 0.0 <= self.recent_ratio <= 1.0:
+            raise ValueError("recent_ratio 必须在 [0, 1] 内")
+        if not isinstance(self.recent_window, int) or self.recent_window <= 0:
+            raise ValueError("recent_window 必须为正整数")
+        if self.recent_ratio > 0 and self.recent_window > self.capacity:
+            raise ValueError("启用近期采样时，recent_window 不能超过 capacity")
+        self.offline_ratio_at_step(0, 0)
+
+    def offline_ratio_at_step(self, env_steps: int, online_warmup_steps: int) -> float:
+        if not 0.0 <= self.offline_ratio <= 1.0:
+            raise ValueError("offline_ratio 必须在 [0, 1] 内")
+        if self.offline_ratio_decay_steps < 0:
+            raise ValueError("offline_ratio_decay_steps 必须不小于 0")
+        if self.offline_ratio_decay_steps == 0:
+            return float(self.offline_ratio)
+        elapsed = max(0, env_steps - max(1, online_warmup_steps))
+        remaining = max(0.0, 1.0 - elapsed / self.offline_ratio_decay_steps)
+        return float(self.offline_ratio * remaining)
 
 
 @dataclass

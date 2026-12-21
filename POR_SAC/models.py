@@ -2,11 +2,33 @@ from __future__ import annotations
 
 import torch
 from torch import nn
+from torch.distributions import Independent, Normal
 
 from POR_test.config import PORConfig
 from POR_test.models import GaussianPolicy, SquashedGaussianDistribution, SquashedGaussianPolicy, build_mlp
 from POR_test.por_agent import PORResidualAgent
 from .config import SACConfig
+
+
+class AdaptiveExecutePolicy(SquashedGaussianPolicy):
+    """保留 POR 的均值网络和全局 log_std，学习状态相关的探索方差修正。"""
+
+    def __init__(self, input_dim: int, output_dim: int, **kwargs) -> None:
+        super().__init__(input_dim=input_dim, output_dim=output_dim, **kwargs)
+        # 新增层为零初始化，避免额外消耗随机数影响其余网络的初始权重。
+        with torch.random.fork_rng(devices=[]):
+            self.log_std_network = nn.Linear(input_dim, output_dim)
+        nn.init.zeros_(self.log_std_network.weight)
+        nn.init.zeros_(self.log_std_network.bias)
+
+    def forward(self, inputs: torch.Tensor) -> Independent | SquashedGaussianDistribution:
+        mean = self._distribution_mean(inputs)
+        log_std = self.log_std + self.log_std_network(inputs)
+        log_std = log_std.clamp(self.log_std_min, self.log_std_max)
+        base = Independent(Normal(mean, log_std.exp()), 1)
+        if self.squash_actions:
+            return SquashedGaussianDistribution(base, self.action_limit)
+        return base
 
 
 class PORActor(nn.Module):
@@ -17,7 +39,7 @@ class PORActor(nn.Module):
         [state, goal] -> execute_policy -> pre-squash mean -> Gaussian(raw_action)
         action = action_limit * tanh(raw_action)
 
-    Guide 在 SAC 更新中使用确定性均值；Execute 的 log_std 作为动作噪声。
+    Guide 在 SAC 更新中使用确定性均值；Execute 支持状态相关的 log_std。
     Guide 的 log_std 保留用于兼容 POR checkpoint，但不参与 SAC 的 log_prob。
     """
     def __init__(self, por_config: PORConfig, sac_config: SACConfig,) -> None:
@@ -36,7 +58,11 @@ class PORActor(nn.Module):
             hidden_layers=por_config.hidden_layers,
         )
 
-        self.execute_policy = SquashedGaussianPolicy(
+        execute_policy_cls = (
+            AdaptiveExecutePolicy if sac_config.state_dependent_log_std
+            else SquashedGaussianPolicy
+        )
+        self.execute_policy = execute_policy_cls(
             input_dim=self.state_dim + self.goal_dim,
             output_dim=self.action_dim,
             hidden_dim=por_config.hidden_dim,

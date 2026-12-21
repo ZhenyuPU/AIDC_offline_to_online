@@ -23,7 +23,10 @@ from POR_test.splits import load_date_split
 from POR_SAC.config import (
     PROJECT_ROOT, OnlineTrainingConfig, PORSACDataConfig, ReplayConfig, SACConfig,
 )
-from POR_SAC.environment import DatasetBundle, build_dataset_bundle, create_train_env, create_validation_env
+from POR_SAC.environment import (
+    DatasetBundle, build_dataset_bundle, create_train_env, create_validation_env,
+    estimate_online_observation_stats,
+)
 from POR_SAC.models import TwinQCritic
 from POR_SAC.replay_buffer import MixedReplayBuffer, OnlineReplayBuffer
 from POR_SAC.sac_agent import SACAgent as SharedSACAgent
@@ -54,15 +57,22 @@ def find_por_sac_run(project_root: Path = PROJECT_ROOT) -> Path | None:
 
 @dataclass
 class SACExperimentConfig:
-    env: EnvConfig = field(default_factory=EnvConfig)
+    env: EnvConfig = field(default_factory=lambda: EnvConfig(obs_dim=127, crac_cop_min=0.75))
     data: PORSACDataConfig = field(default_factory=lambda: PORSACDataConfig(project_root=PROJECT_ROOT))
-    network: SACNetworkConfig = field(default_factory=SACNetworkConfig)
+    network: SACNetworkConfig | None = None
     sac: SACConfig = field(default_factory=lambda: SACConfig(preserve_por_action_mean=False))
     replay: ReplayConfig = field(default_factory=lambda: ReplayConfig(capacity=100_000, offline_ratio=0.0))
     online: OnlineTrainingConfig = field(default_factory=lambda: OnlineTrainingConfig(
         critic_warmup_updates=0, output_root=PROJECT_ROOT / "Agent" / "loggers",
     ))
     reference_run: Path | None = None
+    observation_calibration_steps: int = 4096
+
+    def __post_init__(self):
+        if self.network is None:
+            self.network = SACNetworkConfig(state_dim=self.env.obs_dim, action_dim=self.env.action_dim)
+        if self.observation_calibration_steps < 0:
+            raise ValueError("observation_calibration_steps 必须不小于 0")
 
     @classmethod
     def from_por_sac_run(cls, run_dir: str | Path | None = None,
@@ -98,7 +108,7 @@ class SACExperimentConfig:
             env=EnvConfig(**source["env"]), data=PORSACDataConfig(**data),
             network=SACNetworkConfig(**network), sac=SACConfig(**algorithm),
             replay=ReplayConfig(**replay), online=OnlineTrainingConfig(**online),
-            reference_run=run_dir,
+            reference_run=run_dir, observation_calibration_steps=0,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -147,6 +157,7 @@ class SACAgent(SharedSACAgent):
         nn.Module.__init__(self)
         self.network_config = network_config
         self.sac_config = sac_config
+        self._online_update_count = 0
         self.actor = SACActor(network_config, sac_config)
         self.critic = TwinQCritic(
             state_dim=network_config.state_dim, action_dim=network_config.action_dim,
@@ -183,7 +194,8 @@ class SACAgent(SharedSACAgent):
             "agent_state_dict": self.state_dict(),
             "actor_optimizer_state_dict": self.actor_optimizer.state_dict(),
             "critic_optimizer_state_dict": self.critic_optimizer.state_dict(),
-            "target_entropy": self.target_entropy, "extra": extra or {},
+            "target_entropy": self.target_entropy,
+            "online_update_count": self._online_update_count, "extra": extra or {},
         }
         if self.alpha_optimizer is not None:
             checkpoint["alpha_optimizer_state_dict"] = self.alpha_optimizer.state_dict()
@@ -195,6 +207,7 @@ class SACAgent(SharedSACAgent):
             raise ValueError("请选择标准 SAC checkpoint")
         self.load_state_dict(checkpoint["agent_state_dict"])
         self.target_entropy = float(checkpoint["target_entropy"])
+        self._online_update_count = int(checkpoint.get("online_update_count", 0))
         if load_optimizers:
             self.actor_optimizer.load_state_dict(checkpoint["actor_optimizer_state_dict"])
             self.critic_optimizer.load_state_dict(checkpoint["critic_optimizer_state_dict"])
@@ -208,6 +221,7 @@ class SACTrainer(PORSACTrainer):
 
     def __init__(self, config: SACExperimentConfig, bundle: DatasetBundle | None = None,
                  run_name: str | None = None):
+        config.replay.__post_init__()
         if config.online.pretrained_por_path is not None:
             raise ValueError("标准 SAC 不加载预训练 POR checkpoint")
         if config.replay.offline_ratio == 0 and config.online.critic_warmup_updates > 0:
@@ -228,6 +242,29 @@ class SACTrainer(PORSACTrainer):
             saved_split = load_date_split(config.data.date_split_path)
             if any(saved_split.get(month) != dates for month, dates in self.bundle.date_split.items()):
                 raise ValueError("SAC 实际日期划分与对照实验日期划分不一致")
+
+        # 先估计在线状态统计量，再构造数据与 Agent，训练和评估共用固定尺度。
+        if config.online.resume_from is not None:
+            saved_path = Path(config.online.resume_from).parent / "config.json"
+            if saved_path.is_file():
+                saved_env = json.loads(saved_path.read_text(encoding="utf-8"))["env"]
+                if saved_env["obs_dim"] != config.env.obs_dim:
+                    raise ValueError("续训观测维度与已保存配置不一致")
+                config.env.obs_stats = saved_env["obs_stats"]
+                config.env.crac_cop_min = saved_env.get("crac_cop_min", 0.05)
+        elif config.observation_calibration_steps > 0:
+            calibration_env = create_train_env(
+                env_cfg=config.env, data_config=config.data,
+                max_episode_steps=config.online.episode_length, bundle=self.bundle,
+            )
+            try:
+                config.env.obs_stats = estimate_online_observation_stats(
+                    calibration_env, config.observation_calibration_steps, config.online.seed,
+                )
+            finally:
+                calibration_env.close()
+            print("Online observation statistics:", config.env.obs_stats)
+            set_random_seed(config.online.seed)
 
         # 纯在线基线也使用相同的历史训练奖励尺度，历史 transition 不进入在线优化。
         offline_dataset, self.reward_scale = build_offline_transition_dataset(
@@ -254,6 +291,8 @@ class SACTrainer(PORSACTrainer):
             self.env_steps = int(checkpoint["step"])
         self.online_buffer = OnlineReplayBuffer(
             config.replay.capacity, config.network.state_dim, config.network.action_dim,
+            recent_ratio=config.replay.recent_ratio,
+            recent_window=config.replay.recent_window,
         )
         self.mixed_buffer = MixedReplayBuffer(self.offline_dataset, self.online_buffer, config.replay.offline_ratio)
         self.train_env = create_train_env(
@@ -301,12 +340,18 @@ def main():
     parser.add_argument("--total-env-steps", type=int)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--offline-ratio", type=float, default=0.0)
+    parser.add_argument("--recent-ratio", type=float)
+    parser.add_argument("--recent-window", type=int)
     args = parser.parse_args()
     config = SACExperimentConfig.from_por_sac_run(args.reference_run)
     config.online.device = args.device
     if args.total_env_steps is not None:
         config.online.total_env_steps = args.total_env_steps
     config.replay.offline_ratio = args.offline_ratio
+    if args.recent_ratio is not None:
+        config.replay.recent_ratio = args.recent_ratio
+    if args.recent_window is not None:
+        config.replay.recent_window = args.recent_window
     config.replay.__post_init__()
     config.online.__post_init__()
     trainer = SACTrainer(config, run_name=args.run_name)

@@ -64,7 +64,7 @@ class PriceProvider:
 
 class ObservationBuilder:
     """
-    按照原环境 _get_observation() 的顺序构造113维状态。
+    按照环境 _get_observation() 的顺序构造状态，可追加上一时刻的14维控制动作。
     负责从历史数据中提取机架温度、回风温度、IT功率、制冷功率、电价、室外温度和时间特征
     """
 
@@ -77,6 +77,7 @@ class ObservationBuilder:
         self.cfg = env_cfg
         self.price_provider = price_provider
         self.tariff_mode = tariff_mode
+        self.action_builder = ActionBuilder(env_cfg)
 
     @staticmethod
     def normalize(
@@ -225,6 +226,12 @@ class ObservationBuilder:
             axis=0,
         ).astype(np.float32)
 
+        if self.cfg.include_previous_action:
+            previous_action = self.action_builder.get_previous_physical_action(sample)
+            observation = np.concatenate([
+                observation, self.cfg.normalize_physical_action(previous_action)
+            ]).astype(np.float32)
+
         if observation.shape != (self.cfg.obs_dim,):
             raise ValueError(
                 "Observation shape mismatch: "
@@ -352,45 +359,7 @@ class ActionBuilder:
         self,
         physical_action: np.ndarray,
     ) -> np.ndarray:
-        n_crac = self.cfg.n_crac
-
-        fan = self.normalize_physical(
-            physical_action[:n_crac],
-            self.cfg.fan_speed_min,
-            self.cfg.fan_speed_max,
-        )
-
-        supply_air = self.normalize_physical(
-            physical_action[n_crac:2 * n_crac],
-            self.cfg.sup_air_temp_min,
-            self.cfg.sup_air_temp_max,
-        )
-
-        water_flow = self.normalize_physical(
-            physical_action[
-                2 * n_crac:2 * n_crac + 1
-            ],
-            self.cfg.wat_speed_min,
-            self.cfg.wat_speed_max,
-        )
-
-        supply_water = self.normalize_physical(
-            physical_action[
-                2 * n_crac + 1:2 * n_crac + 2
-            ],
-            self.cfg.sup_wat_temp_min,
-            self.cfg.sup_wat_temp_max,
-        )
-
-        action = np.concatenate(
-            [
-                fan,
-                supply_air,
-                water_flow,
-                supply_water,
-            ],
-            axis=0,
-        ).astype(np.float32)
+        action = self.cfg.normalize_physical_action(physical_action)
 
         outside = np.logical_or(
             action < -1.0,
