@@ -18,6 +18,7 @@ from POR_test.dataset import (
 )
 from POR_test.splits import load_date_split
 from utils.seed import set_random_seed
+from utils.training_resume import restore_training_state, save_histories, save_resume_state
 from .config import PORSACConfig
 from .environment import (
     DatasetBundle, build_dataset_bundle, create_test_env,
@@ -334,6 +335,8 @@ class PORSACTrainer:
         self.agent.save_checkpoint(
             path=path, step=int(step), extra=checkpoint_extra,
         )
+        if filename != "best.pt":
+            save_resume_state(self, step)
         return path
 
     # Critic Warm-up
@@ -499,19 +502,11 @@ class PORSACTrainer:
         return metrics
     
     def _save_step_history(self) -> None:
-        if self.step_history:
-            np.savez_compressed(
-                self.output_dir / "step_history.npz",
-                **{k: np.asarray(v) for k, v in self.step_history.items()},
-            )
-        if self.loss_history:
-            np.savez_compressed(
-                self.output_dir / "loss_history.npz",
-                **{k: np.asarray(v) for k, v in self.loss_history.items()},
-            )
+        save_histories(self)
 
     # 在线训练闭环
     def train(self) -> dict[str, Any]:
+        restore_training_state(self)
         with TrainingDisplay() as display:
             return self._train(display)
 
@@ -646,8 +641,6 @@ class PORSACTrainer:
                 filename="final.pt",
             )
             
-            # save the step history
-            self._save_step_history()
             
             test_checkpoint = final_path
             test_model_step = self.env_steps
@@ -701,6 +694,7 @@ class PORSACTrainer:
                 "output_dir": str(self.output_dir),
             }
         finally:
+            self._save_step_history()
             self.train_env.close()
             self.validation_env.close()
 
