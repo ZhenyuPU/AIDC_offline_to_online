@@ -12,8 +12,7 @@ import pandas as pd
 from Env.cfg import EnvConfig
 from Env.env import DCThermalManagement
 from Env.env_data import MONTH_CREATORS
-from POR_test.config import DataConfig
-from POR_test.splits import load_date_split, transition_is_eligible
+from utils.data_split import DataConfig, build_date_split, transition_is_eligible
 from utils.seed import set_random_seed
 
 
@@ -91,30 +90,9 @@ def build_dataset_bundle(
     data_config: DataConfig,
     env_cfg: EnvConfig,
 ) -> DatasetBundle:
-    """保留 POR 的训练日期，可选地将原测试日期划分为验证和测试。
-
-    注意：这里必须保持与 POR_test/train_por.ipynb 相同的月份顺序、
-    随机数生成器使用顺序和日期划分逻辑。
-    """
-    project_root = Path(data_config.project_root)
-    rng = np.random.default_rng(data_config.split_seed)
+    """构建与 POR 一致的月度数据、公共日期划分和连续转移区间。"""
     expected_dt = pd.Timedelta(hours=env_cfg.dt_hours)
-    validation_ratio = getattr(data_config, "validation_ratio", None)
-    validation_ratio = 0.0 if validation_ratio is None else float(validation_ratio)
-    if not 0.0 < data_config.train_ratio < 1.0:
-        raise ValueError("train_ratio 必须在 (0, 1) 内")
-    if not 0.0 <= validation_ratio < 1.0 - data_config.train_ratio:
-        raise ValueError("validation_ratio 必须非负，且 train_ratio + validation_ratio < 1")
-    source_path = getattr(data_config, "date_split_path", None)
-    source_split = load_date_split(source_path) if source_path is not None else None
-    has_saved_validation = source_split is not None and any(
-        "validation" in dates.values() for dates in source_split.values()
-    )
-    independent_validation = has_saved_validation or validation_ratio > 0
-    splits = ("train", "validation", "test") if independent_validation else ("train", "test")
-
     monthly_datasets: dict[str, Any] = {}
-    date_split: dict[str, dict[Any, str]] = {}
 
     for month in data_config.months:
         _, _, _, month_data, _ = MONTH_CREATORS[month]().process_batch(
@@ -131,52 +109,9 @@ def build_dataset_bundle(
 
         monthly_datasets[month] = month_data
 
-        mm, yy = month.split("_")
-        rack_csv = (
-            project_root
-            / "Data"
-            / f"processed_data_{mm}_20{yy}"
-            / "temp_rack.csv"
-        )
-
-        if not rack_csv.is_file():
-            raise FileNotFoundError(f"找不到历史温度文件: {rack_csv}")
-
-        raw_times = pd.read_csv(
-            rack_csv,
-            usecols=["timestamp"],
-        )["timestamp"]
-
-        dates = sorted(
-            {pd.Timestamp(t).date() for t in raw_times}
-        )
-
-        if len(dates) < 2:
-            raise ValueError(f"{month} 不足两个可划分日期")
-
-        shuffled_dates = [dates[i] for i in rng.permutation(len(dates))]
-        if source_split is not None:
-            saved_month = source_split.get(month, {})
-            if set(saved_month) != set(dates):
-                raise ValueError(f"{month} 的日期与已保存划分文件不一致")
-            train_dates = {day for day, split in saved_month.items() if split == "train"}
-        else:
-            n_train = int(np.floor(len(dates) * data_config.train_ratio + 0.5))
-            train_dates = set(shuffled_dates[:n_train])
-
-        if has_saved_validation:
-            date_split[month] = saved_month.copy()
-            continue
-
-        n_validation = int(np.floor(len(dates) * validation_ratio + 0.5))
-        if not train_dates or len(train_dates) + n_validation >= len(dates):
-            raise ValueError(f"{month} 划分后训练集或测试集为空，请调整数据比例")
-        held_out_dates = [day for day in shuffled_dates if day not in train_dates]
-        validation_dates = set(held_out_dates[:n_validation])
-        month_split = dict.fromkeys(dates, "test")
-        month_split.update(dict.fromkeys(train_dates, "train"))
-        month_split.update(dict.fromkeys(validation_dates, "validation"))
-        date_split[month] = month_split
+    date_split = build_date_split(data_config)
+    independent_validation = any("validation" in dates.values() for dates in date_split.values())
+    splits = ("train", "validation", "test") if independent_validation else ("train", "test")
 
     segments: dict[str, dict[str, list[tuple[int, int]]]] = {split: {} for split in splits}
 

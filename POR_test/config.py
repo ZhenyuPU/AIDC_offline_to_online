@@ -1,21 +1,6 @@
 from dataclasses import dataclass
-from pathlib import Path
 
-
-@dataclass
-class DataConfig:
-    project_root: Path = Path(r"E:\AI Data Center Thermal\aidc_management")
-    months: tuple[str, ...] = ("04_21", "05_21", "06_21", "02_22", "03_22", "04_22", "09_22")
-    split_seed: int = 42
-    train_ratio: float = 0.70
-    tariff_mode: str = "tou"
-    clip_actions: bool = True
-    # 可复用已有实验的日期划分；None 时按随机种子划分。
-    date_split_path: Path | None = None
-
-    @property
-    def price_path(self):
-        return self.project_root / "Data" / "price_sequence.csv"
+from utils.data_split import DataConfig
 
 
 @dataclass
@@ -65,7 +50,7 @@ class TrainingConfig:
     device: str = "cpu"
 
     batch_size: int = 256
-    train_steps: int = 100000
+    train_steps: int = 10000
 
     log_interval: int = 100
     evaluation_interval: int = 100

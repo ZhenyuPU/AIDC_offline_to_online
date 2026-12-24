@@ -5,7 +5,7 @@ import pandas as pd
 import torch
 
 from Env.env import DCThermalManagement
-from POR_test.splits import evaluation_indices
+from utils.data_split import evaluation_indices
 
 
 def initialize_environment_at_index(env, month, dataset, start_index):
@@ -173,6 +173,7 @@ def replay(env, datasets, reference, mode, agent=None, split=None):
 
     historical = mode != "POR"
     rows = []
+    original_max_episode_steps = env.max_episode_steps
 
     if agent is not None:
         was_training = agent.training
@@ -201,6 +202,8 @@ def replay(env, datasets, reference, mode, agent=None, split=None):
 
             for segment in segments:
 
+                # 评估完整连续区间，独立于训练 episode 长度。
+                env.max_episode_steps = len(segment)
                 # 每个连续区间独立初始化环境
                 observation = initialize_environment_at_index(
                     env, month, data, segment[0]
@@ -241,7 +244,7 @@ def replay(env, datasets, reference, mode, agent=None, split=None):
 
                     if terminated or (truncated and i != segment[-1]):
                         raise RuntimeError(
-                            f"{mode} {month} {timestamp} 提前终止"
+                            f"{mode} {month} {timestamp} 提前终止：terminated={terminated}, truncated={truncated}, step={env.current_step}/{env.max_episode_steps}"
                         )
 
                     row = make_row(
@@ -258,6 +261,7 @@ def replay(env, datasets, reference, mode, agent=None, split=None):
                     rows.append(row)
 
     finally:
+        env.max_episode_steps = original_max_episode_steps
         if agent is not None:
             agent.train(was_training)
 

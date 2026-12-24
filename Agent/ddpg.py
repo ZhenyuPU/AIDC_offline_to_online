@@ -34,8 +34,8 @@ class DDPGConfig(TD3Config):
 
     def __post_init__(self):
         super().__post_init__()
-        if self.policy_delay != 1 or self.target_policy_noise != 0:
-            raise ValueError("DDPG 每次更新 Actor，且目标动作不添加噪声")
+        if self.target_policy_noise != 0:
+            raise ValueError("DDPG目标动作不添加噪声")
 
 
 @dataclass

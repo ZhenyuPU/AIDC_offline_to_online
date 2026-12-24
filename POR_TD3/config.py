@@ -6,7 +6,8 @@ from pathlib import Path
 from typing import Any
 
 from Env.cfg import EnvConfig
-from POR_test.config import DataConfig, PORConfig
+from POR_test.config import PORConfig
+from utils.data_split import DataConfig
 
 
 # 自动定位仓库根目录，避免像原 POR_test/config.py 那样写死本机路径。

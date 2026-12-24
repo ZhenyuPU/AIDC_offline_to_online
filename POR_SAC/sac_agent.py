@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import math
 from collections.abc import Mapping
 from dataclasses import asdict
@@ -27,12 +28,19 @@ _BATCH_KEYS = (
 )
 
 
-def find_pretrained_por_checkpoint(log_root: str | Path) -> Path:
-    """自动选择最近一次 Gaussian + Clamp POR 实验的 checkpoint。"""
+def find_pretrained_por_checkpoint(log_root: str | Path, split_mode: str | None = None) -> Path:
+    """自动选择最近一次 Gaussian + Clamp POR 实验的 checkpoint，可按划分模式筛选。"""
     log_root = Path(log_root)
     for run_dir in sorted(log_root.iterdir(), reverse=True):
         if not run_dir.is_dir():
             continue
+        if split_mode is not None:
+            config_path = run_dir / "env_config.json"
+            if not config_path.is_file() or not (run_dir / "date_split.csv").is_file():
+                continue
+            metadata = json.loads(config_path.read_text(encoding="utf-8"))
+            if metadata.get("data", {}).get("split_mode", "random_days") != split_mode:
+                continue
         final_path = run_dir / "por_final.pt"
         if final_path.is_file():
             candidate = final_path
@@ -49,7 +57,7 @@ def find_pretrained_por_checkpoint(log_root: str | Path) -> Path:
         if checkpoint.get("config", {}).get("execute_distribution", "gaussian") == "gaussian":
             return candidate
 
-    raise FileNotFoundError(f"未找到 Gaussian + Clamp POR checkpoint: {log_root}")
+    raise FileNotFoundError(f"未找到 Gaussian + Clamp POR checkpoint: {log_root}, split_mode={split_mode}")
 
 
 class SACAgent(nn.Module):

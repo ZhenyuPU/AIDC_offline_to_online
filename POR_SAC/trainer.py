@@ -16,7 +16,7 @@ from POR_test.dataset import (
     ActionBuilder, ObservationBuilder, OfflineTransitionDataset,
     PriceProvider, RewardBuilder, to_numpy,
 )
-from POR_test.splits import load_date_split
+from utils.data_split import load_date_split
 from utils.seed import set_random_seed
 from utils.training_resume import restore_training_state, save_histories, save_resume_state
 from .config import PORSACConfig

@@ -18,7 +18,7 @@ from torch import nn
 
 from Env.cfg import EnvConfig
 from POR_test.models import build_mlp
-from POR_test.splits import load_date_split
+from utils.data_split import load_date_split
 from POR_SAC.config import (
     PROJECT_ROOT, OnlineTrainingConfig, PORSACDataConfig, ReplayConfig,
 )
